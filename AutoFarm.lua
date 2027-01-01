@@ -1,10 +1,12 @@
 -- ============================================================
--- DKHUB ManhwaPixel Auto Farm -- Full System (DKHUB UI)
+-- DKHUB ManhwaPixel Auto Farm -- Full System (DKHUB UI) v1.1
 -- Repo UI  : https://github.com/DKHUBz/DKHUB-UI  (DKHUB_UI.lua)
 -- Repo เกม  : https://github.com/DKHUBz/DKHUB-ManhwaPixelLegan
 --
 -- วิธีรัน (วางใน executor ฝั่ง client แล้ว execute):
 --   loadstring(game:HttpGet("https://raw.githubusercontent.com/DKHUBz/DKHUB-UI/main/AutoFarm.lua"))()
+--   ถ้า GitHub raw โหลดไม่ได้ใน executor บางตัว ให้ใช้ CDN สำรอง:
+--   loadstring(game:HttpGet("https://cdn.jsdelivr.net/gh/DKHUBz/DKHUB-UI@main/AutoFarm.lua"))()
 --
 -- วิธีใช้:
 --   * หน้าต่าง DKHUB เปิด/ย่อ/ขยาย/ปิดได้จากปุ่มมุมขวาบนของหน้าต่าง
@@ -30,6 +32,11 @@ local HttpService = game:GetService("HttpService")
 local VirtualUser = game:GetService("VirtualUser")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local player = Players.LocalPlayer
+while not player do
+	task.wait(0.25)
+	player = Players.LocalPlayer
+end
+print("[DKAutoFarm] loading UI...")
 local PlayerGui = player:WaitForChild("PlayerGui")
 
 -- กันรันซ้ำ: ถ้าเคยรันแล้ว ให้ลบหน้าต่างเดิมก่อน
@@ -38,200 +45,35 @@ if oldGui then
 	oldGui:Destroy()
 end
 
----------------------------------------------------------------- ธีม (ชุดเดียวกับ DKHUB_UI.lua)
-local T = {
-	bg     = Color3.fromRGB(20, 20, 24),
-	side   = Color3.fromRGB(26, 26, 31),
-	row    = Color3.fromRGB(38, 38, 46),
-	rowHov = Color3.fromRGB(48, 48, 58),
-	white  = Color3.fromRGB(255, 255, 255),
-	text   = Color3.fromRGB(240, 240, 245),
-	sub    = Color3.fromRGB(145, 145, 158),
-	on     = Color3.fromRGB(46, 204, 90),
-	off    = Color3.fromRGB(70, 70, 82),
-	badge  = Color3.fromRGB(60, 120, 255),
-	font   = Enum.Font.SourceSansBold,
-}
-
-local LOGO_ID = "rbxassetid://86790107799884"
-local LOGO_RECT_OFFSET = Vector2.new(150, 140)
-local LOGO_RECT_SIZE = Vector2.new(660, 660)
-local DISCORD_LINK = "https://discord.gg/nScc6x4yqQ"
-
-local UPDATES = {
-	{ title = "v1.0 Auto Farm Full", text = "• หน้าต่างเปิด/ย่อ/ขยาย/ปิดได้ (ไอคอน DK ลากเปิดกลับ)\n• แท็บ Auto Farm: Story / Dungeon / Arena / World Boss\n• ตั้งรอบสูงสุด, หยุดเมื่อแพ้, ดีเลย์ระหว่างรอบ\n• เช็กด่านถูกล็อกด้วย StoryAllowed ของเกม" },
-	{ title = "v0.3", text = "• สคริปต์เดียวรองรับหลายเกม (ตรวจจับอัตโนมัติ)\n• เพิ่มหมวด Main / Automation / Webhook / Setting\n• เพิ่ม Anti-AFK, ปรับสี UI, Export/Import config" },
-}
-
-local ANNOUNCEMENTS = {
-	{ title = "ยินดีต้อนรับ", text = "ขอบคุณที่ใช้ DKHUB Studio" },
-	{ title = "วิธีใช้ Auto Farm", text = "เลือกโหมด > กด START FARM\nหยุดได้ทุกเมื่อด้วยปุ่ม STOP FARM หรือปิด toggle Auto Farm" },
-	{ title = "ติดตามข่าวสาร", text = "ประกาศอัปเดตและกิจกรรมใหม่ ๆ จะแจ้งใน Discord" },
-}
-
----------------------------------------------------------------- สถานะ / ตัวแปรกลาง
-local Settings = {
-	antiafk = false,
-	accent = { 255, 255, 255 },
-	-- ค่า Auto Farm (ถูก Export/Import ไปกับ config ด้วย)
-	farmMode = "Story",
-	farmStoryMode = "Repeat",
-	farmMaxRuns = 0,
-	farmStopOnLose = true,
-	farmDelay = 2,
-	autoBattle = false,
-	storyAuto = "Repeat",
-	autoSalvage = false,
-}
-local Controls = {}
-local notify
-
-local accentGrads, accentSolids, swatchMarks = {}, {}, {}
-
----------------------------------------------------------------- ตัวช่วยสร้าง UI
-local function new(class, props, parent)
-	local o = Instance.new(class)
-	for k, v in pairs(props) do o[k] = v end
-	if parent then o.Parent = parent end
-	return o
-end
-local function round(o, r) return new("UICorner", { CornerRadius = UDim.new(0, r) }, o) end
-local function label(props, parent)
-	local base = {
-		BackgroundTransparency = 1,
-		TextColor3 = T.text,
-		Font = T.font,
-		TextSize = 16,
-		Text = "",
-	}
-	for k, v in pairs(props) do base[k] = v end
-	return new("TextLabel", base, parent)
-end
-local function tween(o, t, props, style, dir)
-	local tw = TweenService:Create(o, TweenInfo.new(t, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out), props)
-	tw:Play()
-	return tw
-end
-local function hover(o, prop, normal, over)
-	o.MouseEnter:Connect(function() tween(o, 0.12, { [prop] = over }) end)
-	o.MouseLeave:Connect(function() tween(o, 0.12, { [prop] = normal }) end)
-end
-local function applyLogo(parent, radius)
-	if not LOGO_ID or LOGO_ID == "" then return false end
-	local img = new("ImageLabel", {
-		Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1,
-		Image = LOGO_ID, ImageRectOffset = LOGO_RECT_OFFSET, ImageRectSize = LOGO_RECT_SIZE,
-		ScaleType = Enum.ScaleType.Crop,
-	}, parent)
-	round(img, radius or 8)
-	return true
-end
-local function makeDraggable(handle, target, onClick)
-	local dragging, dragStart, startPos, moved = false, nil, nil, false
-	handle.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging = true
-			moved = false
-			dragStart = input.Position
-			startPos = target.Position
-			input.Changed:Connect(function()
-				if input.UserInputState == Enum.UserInputState.End then dragging = false end
-			end)
-		end
-	end)
-	handle.InputChanged:Connect(function(input)
-		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-			local delta = input.Position - dragStart
-			if delta.Magnitude > 4 then moved = true end
-			target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
-		end
-	end)
-	if onClick then
-		handle.MouseButton1Click:Connect(function()
-			if not moved then onClick() end
-		end)
-	end
-end
-local function accentSeq(c)
-	local darker = Color3.new(math.max(c.R - 0.25, 0), math.max(c.G - 0.25, 0), math.max(c.B - 0.25, 0))
-	return ColorSequence.new({ ColorSequenceKeypoint.new(0, c), ColorSequenceKeypoint.new(1, darker) })
-end
-local function trackGrad(g) table.insert(accentGrads, g) return g end
-local function trackSolid(o, prop) table.insert(accentSolids, { o, prop }) return o end
-local function applyAccent(c)
-	Settings.accent = { math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5) }
-	for _, g in ipairs(accentGrads) do
-		pcall(function() g.Color = accentSeq(c) end)
-	end
-	for _, pair in ipairs(accentSolids) do
-		pcall(function() pair[1][pair[2]] = c end)
-	end
-	for _, m in ipairs(swatchMarks) do
-		local s = m.color
-		local same = math.floor(s.R * 255 + 0.5) == Settings.accent[1] and math.floor(s.G * 255 + 0.5) == Settings.accent[2] and math.floor(s.B * 255 + 0.5) == Settings.accent[3]
-		tween(m.stroke, 0.15, { Transparency = same and 0 or 1 })
-	end
-end
-
----------------------------------------------------------------- Anti-AFK / Clipboard / Config
-local afkConn
-local function setAntiAFK(on)
-	Settings.antiafk = on
-	if on and not afkConn then
-		afkConn = player.Idled:Connect(function()
-			VirtualUser:CaptureController()
-			VirtualUser:ClickButton2(Vector2.new())
-		end)
-		notify("เปิด Anti-AFK แล้ว")
-	elseif not on and afkConn then
-		afkConn:Disconnect()
-		afkConn = nil
-		notify("ปิด Anti-AFK แล้ว")
-	end
-end
-local function copyText(txt)
-	local ok = pcall(function() setclipboard(txt) end)
-	notify(ok and "คัดลอกแล้ว" or "แตะค้างที่ช่องข้อความเพื่อคัดลอก")
-end
-local function exportConfig()
-	local box = Controls.config
-	if not box then return end
-	box.Text = HttpService:JSONEncode(Settings)
-	notify("สร้าง config แล้ว – คัดลอกไปเก็บได้")
-end
-local function importConfig()
-	local box = Controls.config
-	if not box then return end
-	local ok, data = pcall(function() return HttpService:JSONDecode(box.Text) end)
-	if not ok or type(data) ~= "table" then notify("config ไม่ถูกต้อง") return end
-	local a = data.accent
-	if type(a) == "table" and type(a[1]) == "number" and type(a[2]) == "number" and type(a[3]) == "number" then
-		applyAccent(Color3.fromRGB(math.clamp(a[1], 0, 255), math.clamp(a[2], 0, 255), math.clamp(a[3], 0, 255)))
-	end
-	if data.antiafk ~= nil and Controls.antiafk then Controls.antiafk.set(data.antiafk == true) end
-	-- ค่าฟาร์ม: อัปเดตตัวแปรภายใน (toggle ในหน้า Automation อัปเดตตามค่าที่ import)
-	for _, key in ipairs({ "farmMode", "farmStoryMode", "farmMaxRuns", "farmStopOnLose", "farmDelay", "autoBattle", "storyAuto", "autoSalvage" }) do
-		if data[key] ~= nil then Settings[key] = data[key] end
-	end
-	if Controls.farmEnabled and data.farmEnabled ~= nil then Controls.farmEnabled.set(data.farmEnabled == true) end
-	notify("โหลด config แล้ว")
-end
-
 ---------------------------------------------------------------- โมดูลเกม (ต่อเข้ากับระบบเดิมของ ManhwaPixel)
-local ManhwaPixelFolder = ReplicatedStorage:WaitForChild("ManhwaPixel", 30)
-local function requireGame(name)
-	if not ManhwaPixelFolder then return nil end
-	local inst = ManhwaPixelFolder:FindFirstChild(name)
-	if not inst then return nil end
-	local ok, mod = pcall(require, inst)
-	if not ok then
-		warn("[DKAutoFarm] require " .. name .. " failed: " .. tostring(mod))
-		return nil
-	end
-	return mod
+-- v1.1: โหลดแบบ lazy ตอนกด START เท่านั้น (เวอร์ชันก่อนรอโฟลเดอร์เกม 30 วิ
+-- + require GameClient ก่อนสร้าง UI ทำให้หน้าต่างไม่ขึ้นถ้าเกมโหลดยังไม่เสร็จ)
+local GameData = nil
+local GameClient = nil
+local gameModulesLoaded = false
+local function loadGameModules()
+if gameModulesLoaded then
+return GameData, GameClient
 end
-local GameData = requireGame("GameData")
-local GameClient = requireGame("GameClient")
+gameModulesLoaded = true
+local folder = ReplicatedStorage:FindFirstChild("ManhwaPixel")
+if not folder then
+return nil, nil
+end
+local function req(name)
+local inst = folder:FindFirstChild(name)
+if not inst then return nil end
+local ok, mod = pcall(require, inst)
+if not ok then
+warn("[DKAutoFarm] require " .. name .. " failed: " .. tostring(mod))
+return nil
+end
+return mod
+end
+GameData = req("GameData")
+GameClient = req("GameClient")
+return GameData, GameClient
+end
 
 local function getEnv()
 	if getgenv then return getgenv() end
@@ -242,11 +84,13 @@ local function findRunningClient()
 	if type(env) == "table" and type(env._DKAutoHub) == "table" then return env._DKAutoHub end
 	if type(_G._DKAutoHub) == "table" then return _G._DKAutoHub end
 	if shared and type(shared._DKAutoHub) == "table" then return shared._DKAutoHub end
+	loadGameModules()
 	if getgc and type(GameClient) == "table" then
 		local ok, gc = pcall(getgc, true)
 		if ok and type(gc) == "table" then
 			local fallback = nil
-			for _, value in ipairs(gc) do
+			for gi, value in ipairs(gc) do
+				if gi > 30000 then break end
 				if type(value) == "table" then
 					local okMt, mt = pcall(getmetatable, value)
 					if okMt and mt == GameClient then
@@ -278,6 +122,7 @@ local function dkNotify(msg)
 end
 
 local function getClient()
+	loadGameModules()
 	local client = findRunningClient()
 	if client then return client end
 	if type(GameClient) == "table" and type(GameClient.Start) == "function" then
