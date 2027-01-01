@@ -1,5 +1,5 @@
 -- ============================================================
--- DKHUB ManhwaPixel Auto Farm v2.0 (script ปกติ ไฟล์เดียว)
+-- DKHUB ManhwaPixel Auto Farm v3.0 (script ปกติ ไฟล์เดียว)
 -- รันปุ๊บ UI ขึ้นทันที ไม่ต้องรอเกมโหลด
 --
 -- วิธีรัน (วางใน executor แล้ว execute):
@@ -13,6 +13,8 @@
 --
 -- ระบบฟาร์ม: เลือกโหมดในแท็บ Auto Farm แล้วกด START FARM
 -- ใช้ StartBattle/AutoRoute ของเกมจริง ของรางวัลตัดสินที่ server
+-- v3 เพิ่ม: Auto Ultimate / Auto Awaken / Auto หาของ (ขายของ+AutoEquipBest)
+--        Auto Summon / Discord Webhook แจ้งเตือน
 -- ============================================================
 
 local Players = game:GetService("Players")
@@ -61,6 +63,25 @@ local Settings = {
 	farmDelay = 2,
 	autoBattle = false,
 	autoSalvage = false,
+	autoUlt = false,
+	autoAwaken = false,
+	awakenScope = "เฉพาะทีมปัจจุบัน",
+	gearSellGrade = "ขายถึง Rare",
+	gearProtectSX = true,
+	autoEquip = false,
+	equipMode = "เฉพาะของสวมใส่",
+	summonTier = "NORMAL (100 Gems/ครั้ง)",
+	summonCount = "x10",
+	summonFree = true,
+	summonFreeOnly = false,
+	summonStopDivine = true,
+	summonStopMythic = false,
+	webhookEnabled = false,
+	webhookUrl = "",
+	whFarm = false,
+	whRare = true,
+	whAwaken = true,
+	whLevel = false,
 }
 local Controls = {}
 local notify
@@ -174,6 +195,7 @@ end
 local function exportConfig()
 	local box = Controls.config
 	if not box then return end
+	if Controls.webhookUrl then Settings.webhookUrl = Controls.webhookUrl.Text end
 	box.Text = HttpService:JSONEncode(Settings)
 	if notify then notify("สร้าง config แล้ว – คัดลอกไปเก็บได้") end
 end
@@ -190,7 +212,7 @@ local function importConfig()
 		applyAccent(Color3.fromRGB(math.clamp(a[1], 0, 255), math.clamp(a[2], 0, 255), math.clamp(a[3], 0, 255)))
 	end
 	if data.antiafk ~= nil and Controls.antiafk then Controls.antiafk.set(data.antiafk == true) end
-	for _, key in ipairs({ "farmMode", "farmStoryMode", "farmMaxRuns", "farmStopOnLose", "farmDelay", "autoBattle", "autoSalvage" }) do
+	for _, key in ipairs({ "farmMode", "farmStoryMode", "farmMaxRuns", "farmStopOnLose", "farmDelay", "autoBattle", "autoSalvage", "autoUlt", "autoAwaken", "awakenScope", "gearSellGrade", "gearProtectSX", "autoEquip", "equipMode", "summonTier", "summonCount", "summonFree", "summonFreeOnly", "summonStopDivine", "summonStopMythic", "webhookEnabled", "webhookUrl", "whFarm", "whRare", "whAwaken", "whLevel" }) do
 		if data[key] ~= nil then Settings[key] = data[key] end
 	end
 	if notify then notify("โหลด config แล้ว") end
@@ -361,6 +383,9 @@ local function stopFarm(reason, silent)
 	if Controls.farmStatus then
 		Controls.farmStatus.Text = statusText
 	end
+	if Settings.webhookEnabled and Settings.whFarm and sendWebhook then
+		sendWebhook("Auto Farm หยุด", string.format("%s\nรอบ %d (ชนะ %d / แพ้ %d)\nGems: %s", tostring(reason or "manual"), Farm.runs, Farm.wins, Farm.losses, tostring(client and client.p and client.p.gems or "-")), 15158332)
+	end
 	dkNotify("หยุดฟาร์ม: " .. tostring(reason or "manual") .. " (รอบ " .. Farm.runs .. ")")
 end
 
@@ -469,6 +494,9 @@ local function startFarm()
 					statusText = string.format("สถานะ: กำลังฟาร์ม %s | รอบ %d/%s (ชนะ %d / แพ้ %d)", modeName, Farm.runs, maxNow > 0 and tostring(maxNow) or "ไม่จำกัด", Farm.wins, Farm.losses)
 					if Controls.farmStatus then Controls.farmStatus.Text = statusText end
 
+					if Settings.webhookEnabled and Settings.whFarm and sendWebhook then
+						sendWebhook(result.win and "Farm ชนะ" or "Farm แพ้", string.format("%s รอบที่ %d\nชนะ %d / แพ้ %d | Gems: %s", modeName, Farm.runs, Farm.wins, Farm.losses, tostring(c.p and c.p.gems or "-")), result.win and 3066993 or 15158332)
+					end
 					if (not result.win) and Settings.farmStopOnLose then
 						stopFarm("แพ้ (stop on lose)")
 						return
@@ -509,9 +537,656 @@ local function startFarm()
 	end)
 end
 
+
+---------------------------------------------------------------- ระบบเสริม v3 (Ultimate / Awaken / หาของ / Summon / Webhook)
+local sendWebhook -- ประกาศล่วงหน้า ใช้ใน farm loop ด้านบน
+local UltSys = { on = false, count = 0, generation = 0 }
+local AwakenSys = { on = false, count = 0, generation = 0 }
+local GearSys = { on = false, sold = 0, generation = 0 }
+local EquipSys = { on = false, generation = 0 }
+local SummonSys = { on = false, pulls = 0, generation = 0 }
+local sysLast = "ระบบเสริมยังไม่ทำงาน"
+local summonCapture = { units = nil, at = 0 }
+local summonWrapperClient = nil
+
+local function updateSysStatus()
+	if not Controls.sysStatus then return end
+	Controls.sysStatus.Text = string.format("Ultimate: %s (%d ครั้ง) | Awaken: %s (%d ตัว) | Summon: %s (%d ครั้ง) | ขายของแล้ว: %d ชิ้น | Auto Equip: %s\nล่าสุด: %s",
+		UltSys.on and "เปิด" or "ปิด", UltSys.count,
+		AwakenSys.on and "เปิด" or "ปิด", AwakenSys.count,
+		SummonSys.on and "เปิด" or "ปิด", SummonSys.pulls,
+		GearSys.sold,
+		EquipSys.on and "เปิด" or "ปิด",
+		sysLast)
+end
+
+sendWebhook = function(title, description, color)
+	task.spawn(function()
+		local url = Settings.webhookUrl or ""
+		if Controls.webhookUrl then url = Controls.webhookUrl.Text or url end
+		url = tostring(url):gsub("%s+", "")
+		if not Settings.webhookEnabled or url == "" then return end
+		if not (url:find("discord.com/api/webhooks/", 1, true) or url:find("discordapp.com/api/webhooks/", 1, true)) then
+			warn("[DKAutoFarm] webhook url ไม่ถูกต้อง (ต้องเป็นลิงก์ discord webhook)")
+			return
+		end
+		local ok, err = pcall(function()
+			HttpService:RequestAsync({
+				Url = url, Method = "POST", Headers = { ["Content-Type"] = "application/json" },
+				Body = HttpService:JSONEncode({
+					username = "DKHUB ManhwaPixel",
+					embeds = { {
+						title = tostring(title or "DKHUB"),
+						description = tostring(description or ""):sub(1, 1000),
+						color = tonumber(color) or 3447003,
+						timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+					} },
+				}),
+			})
+		end)
+		if not ok then warn("[DKAutoFarm] webhook ส่งไม่สำเร็จ: " .. tostring(err)) end
+	end)
+end
+
+---------------------------------------------------------------- Auto Ultimate
+local function setAutoUlt(on)
+	UltSys.on = on == true
+	UltSys.generation = UltSys.generation + 1
+	if not UltSys.on then
+		dkNotify("ปิด Auto Ultimate")
+		updateSysStatus()
+		return
+	end
+	local generation = UltSys.generation
+	dkNotify("เปิด Auto Ultimate แล้ว (กดอัลติเองเมื่อพลังงานเต็ม 100)")
+	task.spawn(function()
+		local lastTry = {}
+		while UltSys.on and UltSys.generation == generation do
+			task.wait(0.25)
+			local client = findRunningClient()
+			local battle = client and client.b
+			if client and battle and not battle.done and client.p then
+				local settings = client.p.settings or {}
+				-- เงื่อนไขเดียวกับ TapCard ของเกม: ถ้า AUTO BATTLE ของเกมคุมอยู่ เกมจะใช้อัลติเอง
+				local canManual = (not battle.raidShared or not settings.auto) and (battle.raidShared or not battle.auto)
+				if canManual then
+					for slot = 1, 4 do
+						local unit = nil
+						for _, u in ipairs(battle.units or {}) do
+							if u.id == "H" .. slot then unit = u end
+						end
+						if unit and (unit.hp or 0) > 0 and (unit.energy or 0) >= 100 and (not unit.ownerId or unit.ownerId == client.p.userId) then
+							if os.clock() - (lastTry[slot] or 0) >= 1 then
+								lastTry[slot] = os.clock()
+								local ok = pcall(function() client:Request("Ult", { slot = slot }) end)
+								if ok then UltSys.count = UltSys.count + 1 end
+							end
+						end
+					end
+				end
+			end
+		end
+	end)
+	updateSysStatus()
+end
+
+---------------------------------------------------------------- Auto Awaken
+local AWAKEN_COST = { 2500, 5000, 10000, 0, 25000 }
+local function awakenCandidates(client)
+	local list = {}
+	if not client or not client.p or type(client.p.heroes) ~= "table" then return list end
+	local p = client.p
+	loadGameModules()
+	local teamSet = {}
+	local team = p.teams and p.teams[p.teamSlot]
+	if type(team) == "table" then
+		for _, k in ipairs(team) do teamSet[k] = true end
+	end
+	for key, hero in pairs(p.heroes) do
+		if type(hero) == "table" and not hero.awake and (hero.level or 0) >= 60 then
+			local isDivine = false
+			if GameData and type(GameData.IsDivine) == "function" then
+				local ok, res = pcall(GameData.IsDivine, key)
+				isDivine = ok and res == true
+			elseif GameData and GameData.Heroes and GameData.Heroes[key] then
+				isDivine = GameData.Heroes[key].r == 6
+			end
+			if not isDivine then
+				local r = 1
+				if GameData and GameData.Heroes and GameData.Heroes[key] and GameData.Heroes[key].r then
+					r = GameData.Heroes[key].r
+				end
+				local costOk = false
+				if key == "ny_aster" then
+					costOk = true
+				elseif r == 4 then
+					costOk = (p.medals and (p.medals[key] or 0) >= 1) or false
+				else
+					costOk = (p.gems or 0) >= (AWAKEN_COST[r] or 0)
+				end
+				if costOk then
+					table.insert(list, { key = key, inTeam = teamSet[key] == true, r = r })
+				end
+			end
+		end
+	end
+	table.sort(list, function(a, b)
+		if a.inTeam ~= b.inTeam then return a.inTeam end
+		return tostring(a.key) < tostring(b.key)
+	end)
+	return list
+end
+
+local function awakenOne(client, key)
+	local errMsg = nil
+	pcall(function()
+		client:Request("Awaken", { key = key }, function() end, function(msg) errMsg = tostring(msg) end)
+	end)
+	local waited = 0
+	while waited < 4 do
+		task.wait(0.4)
+		waited = waited + 0.4
+		local h = client.p and client.p.heroes and client.p.heroes[key]
+		if h and h.awake then return true end
+		if errMsg then return false end
+	end
+	local h = client.p and client.p.heroes and client.p.heroes[key]
+	return h ~= nil and h.awake == true
+end
+
+local function heroDisplayName(key)
+	loadGameModules()
+	if GameData and GameData.Heroes and GameData.Heroes[key] then
+		return GameData.Heroes[key].name or key
+	end
+	return key
+end
+
+local function awakenSweep(client, label)
+	local cands = awakenCandidates(client)
+	if Settings.awakenScope == "เฉพาะทีมปัจจุบัน" then
+		local filtered = {}
+		for _, c in ipairs(cands) do
+			if c.inTeam then table.insert(filtered, c) end
+		end
+		cands = filtered
+	end
+	local done = 0
+	for _, c in ipairs(cands) do
+		local okAwake = awakenOne(client, c.key)
+		if okAwake then
+			done = done + 1
+			AwakenSys.count = AwakenSys.count + 1
+			local nm = heroDisplayName(c.key)
+			sysLast = "Awaken สำเร็จ: " .. nm
+			dkNotify("Awaken สำเร็จ: " .. nm)
+			if Settings.webhookEnabled and Settings.whAwaken then
+				sendWebhook("Awaken สำเร็จ", "ฮันเตอร์ **" .. nm .. "** ปลุกพลังเรียบร้อย!", 16753920)
+			end
+			-- gems/medals เปลี่ยนหลังปลุก: สแกนใหม่จากต้นเพื่อเช็คทรัพยากรล่าสุด
+			client = findRunningClient() or client
+			break
+		end
+		task.wait(0.6)
+		client = findRunningClient() or client
+		if not client or not client.p then break end
+	end
+	if label then
+		dkNotify(string.format("%s: ปลุกสำเร็จ %d ตัว", label, done))
+	end
+	updateSysStatus()
+	return done
+end
+
+local function setAutoAwaken(on)
+	AwakenSys.on = on == true
+	AwakenSys.generation = AwakenSys.generation + 1
+	if not AwakenSys.on then
+		dkNotify("ปิด Auto Awaken")
+		updateSysStatus()
+		return
+	end
+	local generation = AwakenSys.generation
+	dkNotify("เปิด Auto Awaken แล้ว (เช็คตัวที่ Lv60+ และทรัพยากรพอ ทุก 6 วิ)")
+	task.spawn(function()
+		while AwakenSys.on and AwakenSys.generation == generation do
+			local client = getClient()
+			if client and client.p then
+				-- วนสแกนจนไม่มีตัวปลุกได้แล้วในรอบนี้
+				local guard = 0
+				while AwakenSys.on and AwakenSys.generation == generation and guard < 20 do
+					guard = guard + 1
+					local n = awakenSweep(client, nil)
+					if n <= 0 then break end
+					client = findRunningClient() or client
+				end
+			end
+			local waited = 0
+			while AwakenSys.on and AwakenSys.generation == generation and waited < 6 do
+				task.wait(1)
+				waited = waited + 1
+			end
+		end
+	end)
+	updateSysStatus()
+end
+
+---------------------------------------------------------------- Auto หาของ (AutoSell + ขายของที่ไม่ได้ใช้ + Auto Equip Best)
+local GEAR_THRESHOLDS = {
+	["ไม่ขาย"] = 0,
+	["ขาย Common"] = 1,
+	["ขาย Common + Uncommon"] = 1.25,
+	["ขายถึง Rare"] = 1.5,
+	["ขายถึง Epic"] = 2,
+}
+local function gearOrderOf(def)
+	if not def then return 99 end
+	if def.green then return 1.25 end
+	if def.blue then return 1.5 end
+	return tonumber(def.r) or 99
+end
+
+local function applyAutoSell(client)
+	local threshold = GEAR_THRESHOLDS[Settings.gearSellGrade] or 0
+	if threshold <= 0 or not client or not client.p then return 0 end
+	local rarities = { { id = 1, order = 1 }, { id = "G", order = 1.25 }, { id = "R", order = 1.5 }, { id = 2, order = 2 } }
+	local count = 0
+	for _, rr in ipairs(rarities) do
+		if rr.order <= threshold then
+			for _, grade in ipairs({ "D", "C", "B", "A", "S" }) do
+				local key = tostring(rr.id) .. ":" .. grade
+				if not (client.p.autoSell and client.p.autoSell[key] == true) then
+					pcall(function()
+						client:Request("AutoSell", { rarity = rr.id, grade = grade, value = true })
+					end)
+					count = count + 1
+					task.wait(0.15)
+				end
+			end
+		end
+	end
+	return count
+end
+
+local function sellUnequippedNow(client)
+	local threshold = GEAR_THRESHOLDS[Settings.gearSellGrade] or 0
+	if threshold <= 0 then
+		dkNotify("Auto หาของ: ยังไม่ได้เลือกเกรดที่จะขาย")
+		return 0
+	end
+	if not client or not client.p then return 0 end
+	loadGameModules()
+	local p = client.p
+	local equipped = {}
+	for _, hero in pairs(p.heroes or {}) do
+		if type(hero) == "table" and type(hero.gear) == "table" then
+			for _, uid in ipairs(hero.gear) do
+				if uid ~= "" then equipped[uid] = true end
+			end
+		end
+	end
+	for _, loadout in pairs(p.suspendedLoadouts or {}) do
+		if type(loadout) == "table" then
+			for _, uid in ipairs(loadout) do equipped[uid] = true end
+		end
+	end
+	if p.reforgePending and p.reforgePending.uid then equipped[p.reforgePending.uid] = true end
+	local ids = {}
+	for uid, item in pairs(p.gear or {}) do
+		if not equipped[uid] and type(item) == "table" then
+			local def = GameData and GameData.GearById and GameData.GearById[item.def]
+			if gearOrderOf(def) <= threshold then
+				local protect = Settings.gearProtectSX and (tonumber(item.q) or 0) >= 0.9
+				if not protect then table.insert(ids, uid) end
+			end
+		end
+	end
+	table.sort(ids)
+	local sold = 0
+	for i = 1, #ids, 10 do
+		local chunk = {}
+		for j = i, math.min(i + 9, #ids) do table.insert(chunk, ids[j]) end
+		local before = 0
+		for _ in pairs(client.p.gear or {}) do before = before + 1 end
+		pcall(function() client:Request("SellGear", { ids = chunk }) end)
+		task.wait(0.8)
+		local c2 = findRunningClient() or client
+		local after = 0
+		if c2.p then
+			for _ in pairs(c2.p.gear or {}) do after = after + 1 end
+		end
+		if after < before then sold = sold + (before - after) end
+		client = c2
+	end
+	GearSys.sold = GearSys.sold + sold
+	sysLast = "ขายของที่ไม่ได้ใช้: " .. sold .. " ชิ้น"
+	dkNotify("ขายของที่ไม่ได้ใช้แล้ว " .. sold .. " ชิ้น (ได้ Gems/Ore คืนตามเรทของเกม)")
+	updateSysStatus()
+	return sold
+end
+
+local function setAutoGear(on)
+	GearSys.on = on == true
+	GearSys.generation = GearSys.generation + 1
+	if not GearSys.on then
+		dkNotify("ปิด Auto หาของ")
+		updateSysStatus()
+		return
+	end
+	local generation = GearSys.generation
+	dkNotify("เปิด Auto หาของแล้ว (ตั้ง AutoSell ของเกม + ขายของที่ไม่ได้ใช้ทุก 20 วิ)")
+	task.spawn(function()
+		local client = getClient()
+		if client then applyAutoSell(client) end
+		while GearSys.on and GearSys.generation == generation do
+			local c = getClient()
+			if c and c.p then sellUnequippedNow(c) end
+			local waited = 0
+			while GearSys.on and GearSys.generation == generation and waited < 20 do
+				task.wait(1)
+				waited = waited + 1
+			end
+		end
+	end)
+	updateSysStatus()
+end
+
+local EQUIP_MODES = {
+	["เฉพาะของสวมใส่"] = "gear",
+	["ทีม + ของสวมใส่"] = "both",
+	["เฉพาะทีม"] = "team",
+}
+local function equipBestNow(client)
+	if not client or not client.p then
+		dkNotify("Auto Equip Best: profile ยังไม่พร้อม")
+		return false
+	end
+	loadGameModules()
+	if not (GameData and type(GameData.SuggestLoadout) == "function") then
+		dkNotify("Auto Equip Best: ไม่พบ SuggestLoadout ของเกม")
+		return false
+	end
+	local slot = client.inspectTeamSlot or client.p.teamSlot or 1
+	local mode = EQUIP_MODES[Settings.equipMode] or "gear"
+	local team, gear, power, before = GameData.SuggestLoadout(client.p, slot, mode)
+	if not team or #team == 0 then
+		dkNotify("Auto Equip Best: ไม่มีชุดที่แรงกว่า ชุดปัจจุบันดีที่สุดแล้ว")
+		return false
+	end
+	local errMsg = nil
+	pcall(function()
+		client:Request("AutoEquipBest", {
+			confirm = true, team = team, gear = gear, slot = slot, mode = mode, before = before, power = power,
+		}, function() end, function(msg) errMsg = tostring(msg) end)
+	end)
+	task.wait(1.2)
+	if errMsg then
+		dkNotify("Auto Equip Best ไม่สำเร็จ: " .. errMsg)
+		return false
+	end
+	sysLast = "Auto Equip Best: อัปเดตทีม/ของแล้ว"
+	dkNotify("Auto Equip Best อัปเดตแล้ว (ใช้ชุดพลังสูงกว่าชุดเดิม)")
+	updateSysStatus()
+	return true
+end
+
+local function setAutoEquip(on)
+	EquipSys.on = on == true
+	EquipSys.generation = EquipSys.generation + 1
+	if not EquipSys.on then
+		dkNotify("ปิด Auto Equip Best (วนตรวจ)")
+		updateSysStatus()
+		return
+	end
+	local generation = EquipSys.generation
+	dkNotify("เปิด Auto Equip Best แบบวนตรวจทุก 30 วิ")
+	task.spawn(function()
+		while EquipSys.on and EquipSys.generation == generation do
+			local client = getClient()
+			if client and client.p then equipBestNow(client) end
+			local waited = 0
+			while EquipSys.on and EquipSys.generation == generation and waited < 30 do
+				task.wait(1)
+				waited = waited + 1
+			end
+		end
+	end)
+	updateSysStatus()
+end
+
+---------------------------------------------------------------- Auto Summon
+local SUMMON_TIERS = {
+	["NORMAL (100 Gems/ครั้ง)"] = 1,
+	["GOLD (1,500 Gems/ครั้ง)"] = 2,
+	["DIAMOND (7,500 Gems/ครั้ง)"] = 3,
+}
+local SUMMON_COUNTS = { ["x1"] = 1, ["x10"] = 10, ["x50"] = 50 }
+local RARITY_NAMES = { [1] = "RARE", [2] = "EPIC", [3] = "LEGENDARY", [4] = "MYTHIC", [5] = "SECRET", [6] = "DIVINE" }
+
+local function luckyActive(p)
+	if not p then return false end
+	loadGameModules()
+	local now = os.time()
+	if GameData and type(GameData.SummonNow) == "function" then
+		local ok, v = pcall(GameData.SummonNow)
+		if ok and type(v) == "number" then now = v end
+	end
+	if type(p.luckyUntil) == "number" and p.luckyUntil > now then
+		if p.entitlements and p.entitlements.dropBlocked == true then return false end
+		return true
+	end
+	return false
+end
+
+local function uninstallSummonCapture()
+	if summonWrapperClient then
+		pcall(function() summonWrapperClient.SummonResult = nil end)
+		summonWrapperClient = nil
+	end
+end
+
+local function installSummonCapture(client)
+	if not client or summonWrapperClient == client then return end
+	uninstallSummonCapture()
+	local orig = nil
+	pcall(function() orig = client.SummonResult end)
+	if type(orig) ~= "function" then return end
+	summonWrapperClient = client
+	pcall(function()
+		client.SummonResult = function(self, units, repeatState)
+			summonCapture.units = units
+			summonCapture.at = os.clock()
+			return orig(self, units, repeatState)
+		end
+	end)
+end
+
+local function stopSummon(reason)
+	local wasOn = SummonSys.on
+	SummonSys.on = false
+	SummonSys.generation = SummonSys.generation + 1
+	uninstallSummonCapture()
+	if Controls.summonEnabled then Controls.summonEnabled.set(false) end
+	if wasOn or reason then
+		sysLast = "Summon หยุด: " .. tostring(reason or "manual")
+		dkNotify("หยุด Auto Summon: " .. tostring(reason or "manual") .. " (สุ่มไปแล้ว " .. SummonSys.pulls .. " ครั้ง)")
+		if Settings.webhookEnabled and Settings.whRare then
+			local c = findRunningClient()
+			local gems = c and c.p and c.p.gems or "-"
+			sendWebhook("Auto Summon หยุด", string.format("หยุด: %s\nสุ่มทั้งหมด %d ครั้ง\nGems คงเหลือ: %s", tostring(reason or "manual"), SummonSys.pulls, tostring(gems)), 15158332)
+		end
+	end
+	updateSysStatus()
+end
+
+local function summonOnce(client, count, tierIdx, free)
+	local p = client.p
+	summonCapture.units = nil
+	summonCapture.at = 0
+	local rollsBefore = p.rolls or 0
+	local errMsg = nil
+	local payload = { count = count, tier = tierIdx, expectedLucky = luckyActive(p) }
+	if free then
+		payload.free = true
+		payload.tier = 1
+	end
+	local ok = pcall(function()
+		client:Request("Summon", payload, function() end, function(msg) errMsg = tostring(msg) end)
+	end)
+	if not ok then return 0, "ส่งคำขอ Summon ไม่สำเร็จ", {} end
+	local waited = 0
+	while waited < 12 do
+		task.wait(0.4)
+		waited = waited + 0.4
+		if errMsg then return 0, errMsg, {} end
+		if summonCapture.units then break end
+		local c = findRunningClient() or client
+		if c.p and (c.p.rolls or 0) > rollsBefore and not c.busy then
+			task.wait(0.6)
+			break
+		end
+	end
+	local units = summonCapture.units
+	local maxR, names = 0, {}
+	if type(units) == "table" then
+		loadGameModules()
+		for _, u in ipairs(units) do
+			if type(u) == "table" then
+				local r = tonumber(u.r) or 0
+				if r == 0 and u.key and GameData and GameData.Heroes and GameData.Heroes[u.key] then
+					r = GameData.Heroes[u.key].r or 0
+				end
+				if r > maxR then maxR = r end
+				local nm = u.key
+				if u.key and GameData and GameData.Heroes and GameData.Heroes[u.key] then
+					nm = GameData.Heroes[u.key].name or u.key
+				end
+				table.insert(names, tostring(nm))
+			end
+		end
+	end
+	return maxR, nil, names
+end
+
+local function setAutoSummon(on)
+	if not on then
+		stopSummon("manual")
+		return
+	end
+	SummonSys.on = true
+	SummonSys.generation = SummonSys.generation + 1
+	local generation = SummonSys.generation
+	dkNotify("เปิด Auto Summon แล้ว")
+	task.spawn(function()
+		local client = getClient()
+		if not client or not client.p then
+			dkNotify("Auto Summon: ไม่พบ profile ของเกม")
+			stopSummon("ไม่พบ profile")
+			return
+		end
+		loadGameModules()
+		while SummonSys.on and SummonSys.generation == generation do
+			client = findRunningClient() or client
+			if client and client.p then
+				installSummonCapture(client)
+				local bw = 0
+				while client.busy and bw < 15 and SummonSys.on and SummonSys.generation == generation do
+					task.wait(0.5)
+					bw = bw + 0.5
+					client = findRunningClient() or client
+				end
+				if not (SummonSys.on and SummonSys.generation == generation) then return end
+				local p = client.p
+				local now = os.time()
+				if GameData and type(GameData.SummonNow) == "function" then
+					local okNow, v = pcall(GameData.SummonNow)
+					if okNow and type(v) == "number" then now = v end
+				end
+				local count, tierIdx, isFree = nil, nil, false
+				local freeReady = Settings.summonFree and now >= (p.freeAt or 0)
+				if freeReady then
+					count = (GameData and GameData.FreeSummonCount) or 10
+					tierIdx = 1
+					isFree = true
+				elseif Settings.summonFreeOnly then
+					dkNotify("Auto Summon: Free Summon รายวันยังไม่พร้อม")
+					stopSummon("รอ Free Summon รายวัน")
+					return
+				else
+					tierIdx = SUMMON_TIERS[Settings.summonTier] or 1
+					count = SUMMON_COUNTS[Settings.summonCount] or 10
+					local tierData = GameData and GameData.SummonTiers and GameData.SummonTiers[tierIdx]
+					local cost = tierData and (tonumber(tierData.cost) or 0) * count or 0
+					if (p.gems or 0) < cost then
+						dkNotify("Auto Summon: Gems ไม่พอ (ต้องการ " .. cost .. " Gems)")
+						stopSummon("Gems ไม่พอ")
+						return
+					end
+				end
+				local maxR, err, names = summonOnce(client, count, tierIdx, isFree)
+				if err then
+					dkNotify("Auto Summon ไม่สำเร็จ: " .. tostring(err))
+					stopSummon(tostring(err))
+					return
+				end
+				SummonSys.pulls = SummonSys.pulls + count
+				local rarityName = RARITY_NAMES[maxR] or "-"
+				local detail = #names > 0 and table.concat(names, ", ") or "-"
+				sysLast = string.format("Summon x%d%s สูงสุด: %s", count, isFree and " (FREE)" or "", rarityName)
+				dkNotify(string.format("Summon x%d%s เสร็จ | สูงสุด %s | %s", count, isFree and " FREE" or "", rarityName, detail:sub(1, 120)))
+				if Settings.webhookEnabled and Settings.whRare and maxR >= 4 then
+					sendWebhook("Summon ได้ " .. rarityName .. "!", string.format("สุ่ม x%d\nได้: %s\nGems คงเหลือ: %s | Pity: %s", count, detail:sub(1, 800), tostring(p.gems or "-"), tostring(p.pity or "-")), maxR >= 6 and 16753920 or 15158332)
+				end
+				updateSysStatus()
+				if Settings.summonStopDivine and maxR >= 6 then
+					stopSummon("ได้ DIVINE")
+					return
+				end
+				if Settings.summonStopMythic and maxR >= 4 then
+					stopSummon("ได้ " .. rarityName .. " ขึ้นไป")
+					return
+				end
+				task.wait(1.2)
+			else
+				task.wait(2)
+			end
+		end
+	end)
+	updateSysStatus()
+end
+
+---------------------------------------------------------------- ตรวจ Level ขึ้นเพื่อแจ้ง Webhook
+task.spawn(function()
+	local lastLevel = nil
+	while true do
+		task.wait(10)
+		local client = findRunningClient()
+		if client and client.p and type(client.p.level) == "number" then
+			if lastLevel ~= nil and client.p.level > lastLevel and Settings.webhookEnabled and Settings.whLevel then
+				sendWebhook("Level Up!", string.format("เลเวล %d → %d", lastLevel, client.p.level), 3066993)
+			end
+			lastLevel = client.p.level
+		end
+	end
+end)
+
+
 ---------------------------------------------------------------- หน้าต่างหลัก (เปิด/ย่อ/ขยาย/ปิด)
 local gui = new("ScreenGui", { Name = "DKHUB", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 999 }, PlayerGui)
-gui.Destroying:Connect(function() setAntiAFK(false) end)
+gui.Destroying:Connect(function()
+	setAntiAFK(false)
+	UltSys.on = false
+	UltSys.generation = UltSys.generation + 1
+	AwakenSys.on = false
+	AwakenSys.generation = AwakenSys.generation + 1
+	GearSys.on = false
+	GearSys.generation = GearSys.generation + 1
+	EquipSys.on = false
+	EquipSys.generation = EquipSys.generation + 1
+	SummonSys.on = false
+	SummonSys.generation = SummonSys.generation + 1
+	uninstallSummonCapture()
+end)
 
 local SIZE_NORMAL, SIZE_BIG = UDim2.fromOffset(540, 330), UDim2.fromOffset(700, 420)
 
@@ -686,6 +1361,8 @@ local function makeInfo(item, parent)
 	if item.title == "สถานะฟาร์ม" then
 		Controls.farmStatus = bodyLabel
 		bodyLabel.Text = statusText
+	elseif item.title == "สถานะระบบเสริม" then
+		Controls.sysStatus = bodyLabel
 	end
 	return bodyLabel
 end
@@ -892,7 +1569,17 @@ local PAGES = {
 		end },
 		{ type = "toggle", id = "autoSalvage", name = "AUTO SALVAGE / แยกชิ้นส่วนอัตโนมัติ", ready = true, callback = function(state)
 			Settings.autoSalvage = state
-			dkNotify(state and "เปิด Auto Salvage (เกมจัดการตาม setting gear)" or "ปิด Auto Salvage")
+			if state then
+				local client = findRunningClient()
+				if client then
+					local n = applyAutoSell(client)
+					dkNotify("เปิด Auto Salvage แล้ว (ตั้งค่า AutoSell " .. n .. " รายการตามเกรดที่เลือกในแท็บ Auto+)")
+				else
+					dkNotify("เปิด Auto Salvage แล้ว (จะตั้งค่าให้ตอนเข้าเกมได้ profile)")
+				end
+			else
+				dkNotify("ปิด Auto Salvage")
+			end
 		end },
 		{ type = "toggle", name = "DATA SAVER (ลดอัปเดตแบทเทิล)", ready = true, callback = function(state)
 			local client = findRunningClient()
@@ -916,6 +1603,128 @@ local PAGES = {
 				local speed = tonumber(tostring(value):gsub("x", "")) or 1
 				setGameSetting(client, "speed", speed)
 			end
+		end },
+	} },
+	{ group = "ระบบเสริม v3" },
+	{ name = "Auto+", icon = "⚡", title = "Auto+ (Ultimate / Awaken / หาของ / Summon)", items = {
+		{ type = "info", title = "สถานะระบบเสริม", text = "ระบบเสริมยังไม่ทำงาน" },
+		{ type = "info", title = "Auto Ultimate", text = "กดอัลติเองเมื่อพลังงานตัวฮันเตอร์เต็ม 100 (slot 1-4)\nถ้าเปิด AUTO BATTLE ของเกมอยู่ เกมจะใช้อัลติเองอยู่แล้ว สคริปต์จะไม่กดทับ" },
+		{ type = "toggle", id = "autoUlt", name = "Auto Ultimate (อัลติอัตโนมัติ)", ready = true, callback = function(state)
+			Settings.autoUlt = state
+			setAutoUlt(state)
+		end },
+		{ type = "toggle", id = "autoAwaken", name = "Auto Awaken (ปลุกพลังอัตโนมัติ)", ready = true, callback = function(state)
+			Settings.autoAwaken = state
+			setAutoAwaken(state)
+		end },
+		{ type = "dropdown", name = "ขอบเขต Awaken", options = { "เฉพาะทีมปัจจุบัน", "ทุกตัวที่ปลุกได้" }, callback = function(value)
+			Settings.awakenScope = value
+		end },
+		{ type = "button", name = "ปลุกตัวที่ปลุกได้เลย (ครั้งเดียว)", ready = true, callback = function()
+			task.spawn(function()
+				local client = getClient()
+				if not client or not client.p then
+					dkNotify("ยังไม่พบ profile ของเกม")
+					return
+				end
+				local guard = 0
+				while guard < 20 do
+					guard = guard + 1
+					local n = awakenSweep(client, "Awaken ทันที")
+					if n <= 0 then break end
+					client = findRunningClient() or client
+				end
+			end)
+		end },
+		{ type = "toggle", id = "autoGear", name = "Auto หาของ (ขายของที่ไม่ได้ใช้)", ready = true, callback = function(state)
+			setAutoGear(state)
+		end },
+		{ type = "dropdown", name = "เกรดของที่จะขาย", options = { "ขายถึง Rare", "ไม่ขาย", "ขาย Common", "ขาย Common + Uncommon", "ขายถึง Epic" }, callback = function(value)
+			Settings.gearSellGrade = value
+			if value ~= "ไม่ขาย" then
+				local client = findRunningClient()
+				if client then applyAutoSell(client) end
+			end
+		end },
+		{ type = "toggle", name = "กันของเกรด S / X (ไม่ขายของแรง)", ready = true, callback = function(state)
+			Settings.gearProtectSX = state
+		end },
+		{ type = "button", name = "ขายของที่ไม่ได้ใช้ตอนนี้", ready = true, callback = function()
+			task.spawn(function()
+				local client = getClient()
+				if client then sellUnequippedNow(client) end
+			end)
+		end },
+		{ type = "toggle", id = "autoEquip", name = "Auto Equip Best (วนตรวจทุก 30 วิ)", ready = true, callback = function(state)
+			Settings.autoEquip = state
+			setAutoEquip(state)
+		end },
+		{ type = "dropdown", name = "โหมด Auto Equip Best", options = { "เฉพาะของสวมใส่", "ทีม + ของสวมใส่", "เฉพาะทีม" }, callback = function(value)
+			Settings.equipMode = value
+		end },
+		{ type = "button", name = "Auto Equip Best ตอนนี้", ready = true, callback = function()
+			task.spawn(function()
+				local client = getClient()
+				if client then equipBestNow(client) end
+			end)
+		end },
+		{ type = "toggle", id = "summonEnabled", name = "Auto Summon (สุ่มอัตโนมัติ)", ready = true, callback = function(state)
+			setAutoSummon(state)
+		end },
+		{ type = "dropdown", name = "Tier การสุ่ม", options = { "NORMAL (100 Gems/ครั้ง)", "GOLD (1,500 Gems/ครั้ง)", "DIAMOND (7,500 Gems/ครั้ง)" }, callback = function(value)
+			Settings.summonTier = value
+		end },
+		{ type = "dropdown", name = "จำนวนต่อครั้ง", options = { "x10", "x1", "x50" }, callback = function(value)
+			Settings.summonCount = value
+		end },
+		{ type = "toggle", name = "ใช้ Free Summon รายวันก่อน (x10 ฟรี)", ready = true, callback = function(state)
+			Settings.summonFree = state
+		end },
+		{ type = "toggle", name = "สุ่มฟรีอย่างเดียว (ไม่เสีย Gems)", ready = true, callback = function(state)
+			Settings.summonFreeOnly = state
+		end },
+		{ type = "toggle", name = "หยุดเมื่อได้ DIVINE", ready = true, callback = function(state)
+			Settings.summonStopDivine = state
+		end },
+		{ type = "toggle", name = "หยุดเมื่อได้ MYTHIC ขึ้นไป", ready = true, callback = function(state)
+			Settings.summonStopMythic = state
+		end },
+	} },
+	{ name = "Webhook", icon = "🔔", title = "Discord Webhook", items = {
+		{ type = "info", title = "วิธีตั้ง Webhook", text = "เปิด Discord → ตั้งค่าเซิร์ฟเวอร์/แชท → Integrations → Webhooks → New Webhook → Copy URL แล้ววางในช่องด้านล่าง\nสคริปต์จะส่งแจ้งเตือนเข้าแชทนั้นให้ (ผลฟาร์ม, สุ่มได้ตัวหายาก, Awaken, เลเวลอัพ)" },
+		{ type = "toggle", id = "webhookEnabled", name = "เปิด Discord Webhook", ready = true, callback = function(state)
+			Settings.webhookEnabled = state
+			if state then
+				if Controls.webhookUrl then Settings.webhookUrl = Controls.webhookUrl.Text end
+				dkNotify(Settings.webhookUrl ~= "" and "เปิด Webhook แล้ว" or "เปิด Webhook แล้ว แต่ยังไม่ได้วาง URL")
+			else
+				dkNotify("ปิด Webhook แล้ว")
+			end
+		end },
+		{ type = "textbox", id = "webhookUrl", name = "Webhook URL", placeholder = "https://discord.com/api/webhooks/..." },
+		{ type = "toggle", name = "แจ้งผลฟาร์มทุกรอบ + สรุปตอนหยุด", ready = true, callback = function(state)
+			Settings.whFarm = state
+		end },
+		{ type = "toggle", name = "แจ้งเมื่อสุ่มได้ MYTHIC ขึ้นไป / DIVINE", ready = true, callback = function(state)
+			Settings.whRare = state
+		end },
+		{ type = "toggle", name = "แจ้งเมื่อ Awaken สำเร็จ", ready = true, callback = function(state)
+			Settings.whAwaken = state
+		end },
+		{ type = "toggle", name = "แจ้งเมื่อเลเวลอัพ", ready = true, callback = function(state)
+			Settings.whLevel = state
+		end },
+		{ type = "button", name = "ส่งข้อความทดสอบ Webhook", ready = true, callback = function()
+			if Controls.webhookUrl then Settings.webhookUrl = Controls.webhookUrl.Text end
+			if tostring(Settings.webhookUrl or "") == "" then
+				dkNotify("ยังไม่ได้วาง Webhook URL")
+				return
+			end
+			local prev = Settings.webhookEnabled
+			Settings.webhookEnabled = true
+			sendWebhook("ทดสอบ Webhook", "DKHUB ManhwaPixel Auto Farm v3 เชื่อมต่อ Webhook สำเร็จ!", 3066993)
+			task.delay(2, function() Settings.webhookEnabled = prev end)
+			dkNotify("ส่งข้อความทดสอบแล้ว เช็คใน Discord ได้เลย")
 		end },
 	} },
 	{ name = "Discord", icon = "💬", title = "Discord", items = {
@@ -985,6 +1794,16 @@ if type(env) == "table" then
 		Stop = function() stopFarm("api") end,
 		Settings = Settings,
 		Farm = Farm,
+		Ult = UltSys,
+		Awaken = AwakenSys,
+		Gear = GearSys,
+		SummonState = SummonSys,
+		Webhook = sendWebhook,
+		SetAutoUlt = setAutoUlt,
+		SetAutoAwaken = setAutoAwaken,
+		SetAutoGear = setAutoGear,
+		SetAutoEquip = setAutoEquip,
+		SetAutoSummon = setAutoSummon,
 	}
 end
 print("[DKAutoFarm] UI ready -- แท็บ Auto Farm พร้อมใช้งาน (RightShift เปิด/ย่อ)")
