@@ -1,5 +1,5 @@
 -- ============================================================
--- DKHUB ManhwaPixel Auto Farm v3.1 (script ปกติ ไฟล์เดียว)
+-- DKHUB ManhwaPixel Auto Farm v3.2 (script ปกติ ไฟล์เดียว)
 -- รันปุ๊บ UI ขึ้นทันที ไม่ต้องรอเกมโหลด
 --
 -- วิธีรัน (วางใน executor แล้ว execute):
@@ -16,6 +16,7 @@
 -- v3 เพิ่ม: Auto Ultimate / Auto Awaken / Auto หาของ (ขายของ+AutoEquipBest)
 --        Auto Summon / Discord Webhook แจ้งเตือน
 -- v3.1 เพิ่ม: Auto Event ชั่วโมงสุดท้าย (NY Last Hour / Meridian) กดเข็มตรงโซนอัตโนมัติ
+-- v3.2 แก้: หา GameClient แบบทนทาน (หลายชั้น + วนรอ profile) เครื่องที่ getgc ใช้ไม่ได้ก็กดได้
 -- ============================================================
 
 local Players = game:GetService("Players")
@@ -257,32 +258,142 @@ local function getEnv()
 	return _G
 end
 
-local function findRunningClient()
-	local env = getEnv()
-	if type(env) == "table" and type(env._DKAutoHub) == "table" then return env._DKAutoHub end
-	if type(_G._DKAutoHub) == "table" then return _G._DKAutoHub end
-	if shared and type(shared._DKAutoHub) == "table" then return shared._DKAutoHub end
-	loadGameModules()
-	if getgc and type(GameClient) == "table" then
-		local ok, gc = pcall(getgc, true)
-		if ok and type(gc) == "table" then
-			local fallback = nil
-			for gi, value in ipairs(gc) do
-				if gi > 30000 then break end
-				if type(value) == "table" then
-					local okMt, mt = pcall(getmetatable, value)
-					if okMt and mt == GameClient then
-						if value.p and value.gui then return value end
-						if value.gui then fallback = value end
-					end
-				end
-			end
-			if fallback then return fallback end
-		end
-	end
-	return nil
+local function clientLooksValid(c)
+  if type(c) ~= "table" then return false end
+  if type(c.Request) ~= "function" then return false end
+  if not c.gui then return false end
+  return true
 end
 
+local function findClientByGui()
+  -- เกมสร้าง ScreenGui ชื่อ ManhwaPixel ใน PlayerGui ไว้เสมอตอน Mount
+  local guiObj = PlayerGui:FindFirstChild("ManhwaPixel")
+  if not guiObj then return nil end
+  if getgc then
+    local ok, gc = pcall(getgc, true)
+    if ok and type(gc) == "table" then
+      local fallback = nil
+      local n = #gc
+      if n > 60000 then n = 60000 end
+      for gi = 1, n do
+        local value = gc[gi]
+        if type(value) == "table" then
+          local okGui, g = pcall(function() return value.gui end)
+          if okGui and g == guiObj then
+            local okReq, rq = pcall(function() return value.Request end)
+            if okReq and type(rq) == "function" then
+              if value.p then return value end
+              fallback = fallback or value
+            end
+          end
+        end
+      end
+      if fallback then return fallback end
+    end
+  end
+  return nil
+end
+
+local function findClientByEnv()
+  local env = getEnv()
+  local keys = { "_DKAutoHub", "_DKAutoFarmClient" }
+  for _, k in ipairs(keys) do
+    if type(env) == "table" and clientLooksValid(env[k]) then return env[k] end
+    if type(_G[k]) == "table" and clientLooksValid(_G[k]) then return _G[k] end
+    if shared and type(shared[k]) == "table" and clientLooksValid(shared[k]) then return shared[k] end
+  end
+  -- instance ที่โค้ดเดิมของเราเคยสร้างไว้ (รองรับทั้งชื่อเก่า/ใหม่)
+  if type(env) == "table" and type(env._DKAutoFarm) == "table" and type(env._DKAutoFarm.Client) == "table" then
+    if clientLooksValid(env._DKAutoFarm.Client) then return env._DKAutoFarm.Client end
+  end
+  return nil
+end
+
+local function findClientByMetatable()
+  if not getgc then return nil end
+  loadGameModules()
+  if type(GameClient) ~= "table" then return nil end
+  local ok, gc = pcall(getgc, true)
+  if not ok or type(gc) ~= "table" then return nil end
+  local fallback = nil
+  local n = #gc
+  if n > 60000 then n = 60000 end
+  for gi = 1, n do
+    local value = gc[gi]
+    if type(value) == "table" then
+      local okMt, mt = pcall(getmetatable, value)
+      if okMt and mt == GameClient then
+        if value.p and value.gui then return value end
+        if value.gui and not fallback then fallback = value end
+      end
+    end
+  end
+  return fallback
+end
+
+local function storeClientRef(c)
+  if not c then return end
+  local env = getEnv()
+  if type(env) == "table" then
+    env._DKAutoHub = c
+    env._DKAutoFarmClient = c
+  end
+  _G._DKAutoHub = c
+  _G._DKAutoFarmClient = c
+  if shared then
+    shared._DKAutoHub = c
+    shared._DKAutoFarmClient = c
+  end
+end
+
+local function findRunningClient()
+  local c = findClientByEnv()
+  if c then return c end
+  c = findClientByGui()
+  if c then
+    storeClientRef(c)
+    return c
+  end
+  c = findClientByMetatable()
+  if c then
+    storeClientRef(c)
+    return c
+  end
+  return nil
+end
+
+local function waitForClientProfile(timeout)
+  -- วนหา client จน profile โหลดเสร็จ (กันเครื่องที่โหลดช้า / getgc ช้า)
+  local deadline = os.clock() + (tonumber(timeout) or 60)
+  local triedStart = 0
+  local lastStartTry = 0
+  while os.clock() < deadline do
+    local c = findRunningClient()
+    if c and c.p then return c end
+    -- ถ้ายังไม่มี gui ของเกมเลย แปลว่าเกมยัง Mount ไม่เสร็จ ให้ลอง Start เองเป็นระยะ
+    local hasGameGui = PlayerGui:FindFirstChild("ManhwaPixel") ~= nil
+    if not hasGameGui and os.clock() - lastStartTry > 4 then
+      lastStartTry = os.clock()
+      triedStart = triedStart + 1
+      loadGameModules()
+      if type(GameClient) == "table" and type(GameClient.Start) == "function" then
+        local ok, res = pcall(function()
+          return GameClient.Start(PlayerGui)
+        end)
+        if ok and res then
+          storeClientRef(res)
+          if res.p then return res end
+        else
+          warn("[DKAutoFarm] GameClient.Start failed: " .. tostring(res))
+        end
+      end
+    end
+    task.wait(0.5)
+  end
+  local c = findRunningClient()
+  if c then return c end
+  return nil
+end
 local Farm = {
 	running = false,
 	runs = 0,
@@ -299,25 +410,8 @@ local function dkNotify(msg)
 end
 
 local function getClient()
-	loadGameModules()
-	local client = findRunningClient()
-	if client then return client end
-	if type(GameClient) == "table" and type(GameClient.Start) == "function" then
-		local ok, res = pcall(function()
-			return GameClient.Start(PlayerGui)
-		end)
-		if ok then
-			local env = getEnv()
-			if type(env) == "table" then env._DKAutoHub = res end
-			_G._DKAutoHub = res
-			if shared then shared._DKAutoHub = res end
-			return res
-		end
-		warn("[DKAutoFarm] GameClient.Start failed: " .. tostring(res))
-	end
-	return nil
+  return waitForClientProfile(60)
 end
-
 local function setGameSetting(client, key, value)
 	if not client or type(client.Request) ~= "function" then return false end
 	local ok, err = pcall(function()
@@ -399,18 +493,13 @@ local function startFarm()
 	task.spawn(function()
 		local client = getClient()
 		if not client then
-			dkNotify("ไม่พบ GameClient ของเกม – เข้าเกม ManhwaPixel ให้เรียบร้อยก่อนกด START")
+			dkNotify("ไม่พบ GameClient ของเกม - เข้าเกม ManhwaPixel ให้เรียบร้อยก่อนกด START (ถ้ายังอยู่หน้าเลือกเซิร์ฟเวอร์/กำลังโหลด ให้รอจนเห็นหน้าหลักของเกมก่อน)")
 			if Controls.farmEnabled then Controls.farmEnabled.set(false) end
 			return
 		end
-		local waited = 0
-		while (not client.p) and waited < 30 do
-			task.wait(0.5)
-			waited = waited + 0.5
-			client = findRunningClient() or client
-		end
-		if not client.p then
-			dkNotify("profile ยังโหลดไม่เสร็จ ลองกด START ใหม่อีกครั้ง")
+		client = waitForClientProfile(30) or client
+		if not client or not client.p then
+			dkNotify("ยังไม่พบ profile ของเกม - เข้าเกม ManhwaPixel ให้เรียบร้อย (เห็นหน้าหลักของเกม) แล้วลองกด START ใหม่อีกครั้ง")
 			if Controls.farmEnabled then Controls.farmEnabled.set(false) end
 			return
 		end
@@ -1090,7 +1179,8 @@ local function setAutoSummon(on)
 	task.spawn(function()
 		local client = getClient()
 		if not client or not client.p then
-			dkNotify("Auto Summon: ไม่พบ profile ของเกม")
+			client = waitForClientProfile(30)
+			if not client or not client.p then dkNotify("Auto Summon: ไม่พบ profile ของเกม - เข้าเกมให้เรียบร้อยแล้วลองใหม่") end
 			stopSummon("ไม่พบ profile")
 			return
 		end
@@ -1379,9 +1469,9 @@ local function setAutoEvent(on)
   EventSys.miss = 0
   dkNotify("เปิด Auto Event ชั่วโมงสุดท้ายแล้ว (โหมด " .. tostring(Settings.eventTier) .. ")")
   task.spawn(function()
-    local client = getClient()
+    local client = waitForClientProfile(60)
     if not client or not client.p then
-      dkNotify("Auto Event: ไม่พบ profile ของเกม")
+      dkNotify("Auto Event: ไม่พบ profile ของเกม - เข้าเกม ManhwaPixel ให้เรียบร้อย (เห็นหน้าหลักของเกม) แล้วเปิด Auto Event ใหม่อีกครั้ง")
       stopEvent("ไม่พบ profile")
       return
     end
@@ -2120,6 +2210,9 @@ if type(env) == "table" then
 		SetAutoSummon = setAutoSummon,
 		Event = EventSys,
 		SetAutoEvent = setAutoEvent,
+		Client = findRunningClient(),
+		FindClient = findRunningClient,
+		WaitClient = waitForClientProfile,
 	}
 end
 print("[DKAutoFarm] UI ready -- แท็บ Auto Farm พร้อมใช้งาน (RightShift เปิด/ย่อ)")
