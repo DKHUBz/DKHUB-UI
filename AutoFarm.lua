@@ -1,5 +1,5 @@
 -- ============================================================
--- DKHUB ManhwaPixel Auto Farm v3.2 (script ปกติ ไฟล์เดียว)
+-- DKHUB ManhwaPixel Auto Farm v3.3 (script ปกติ ไฟล์เดียว)
 -- รันปุ๊บ UI ขึ้นทันที ไม่ต้องรอเกมโหลด
 --
 -- วิธีรัน (วางใน executor แล้ว execute):
@@ -17,6 +17,7 @@
 --        Auto Summon / Discord Webhook แจ้งเตือน
 -- v3.1 เพิ่ม: Auto Event ชั่วโมงสุดท้าย (NY Last Hour / Meridian) กดเข็มตรงโซนอัตโนมัติ
 -- v3.2 แก้: หา GameClient แบบทนทาน (หลายชั้น + วนรอ profile) เครื่องที่ getgc ใช้ไม่ได้ก็กดได้
+-- v3.3 แก้ Auto Event ไม่กด: กดเข็มแบบเรียลไทม์จากมุมเข็มจริงของเกม + สูตรเวลา + fallback ทุกชั้น
 -- ============================================================
 
 local Players = game:GetService("Players")
@@ -1328,7 +1329,41 @@ local function nyTapOnce(client, battleId, serial)
   return res, nil
 end
 
-local function runEventBattle(client, generation)
+-- อ่านมุมเข็มจริงจากหน้าปัดของเกม (Hand.Rotation) เพื่อกดตรงจังหวะเป๊ะแบบเรียลไทม์
+local function nyDialHandRotation(client)
+  if not client or not client.gui then return nil end
+  local dial = client.nyDial
+  local shade = dial and dial.shade
+  if not shade then
+    local g = client.gui:FindFirstChild("NYClock", true)
+    shade = g
+  end
+  if not shade then return nil end
+  local hand = shade:FindFirstChild("Hand", true)
+  if not hand then return nil end
+  local ok, rot = pcall(function() return hand.Rotation end)
+  if ok and type(rot) == "number" then return rot end
+  return nil
+end
+
+local function nyZoneFromAngle(angleDeg, target, green, gold)
+  local d = (angleDeg - target + 180) % 360 - 180
+  local a = math.abs(d)
+  if green and a <= green then return "perfect" end
+  if gold and a <= gold then return "good" end
+  return "miss"
+end
+
+local function nyRemainingOf(ny)
+  if not ny then return 0 end
+  if type(ny.remaining) == "number" then return ny.remaining end
+  if type(ny.endsAt) == "number" then
+    return math.max(0, ny.endsAt - workspace:GetServerTimeNow())
+  end
+  return 0
+end
+
+local function runEventBattleV33(client, generation)
   local tier = EVENT_TIERS[Settings.eventTier] or 2
   local p = client.p
   local team = p and p.teams and p.teams[p.teamSlot]
@@ -1356,7 +1391,9 @@ local function runEventBattle(client, generation)
   local battleId = battle.id
   eventStatusUpdate(string.format("สถานะอีเวนต์: กำลังสู้กับเมริเดียน (โหมด %s) ...", tostring(Settings.eventTier)))
   local tappedSerial = nil
+  local lastTapAt = 0
   local guardStart = os.clock()
+  local lastDebugAt = 0
   while EventSys.on and EventSys.generation == generation do
     local c = findRunningClient() or client
     client = c
@@ -1365,55 +1402,71 @@ local function runEventBattle(client, generation)
     if b.done then break end
     local ny = b.ny
     if ny and ny.open and ny.serial ~= tappedSerial then
-      local tHit = computeTapTime(ny)
-      if tHit then
-        while EventSys.on and EventSys.generation == generation do
-          local c2 = findRunningClient() or client
-          local b2 = c2.b
-          if not b2 or b2.id ~= battleId or b2.done then break end
-          local now = workspace:GetServerTimeNow()
-          if now >= tHit then break end
-          local remain = tHit - now
-          if remain > 0.05 then
-            task.wait(math.min(remain - 0.02, 0.25))
-          else
-            task.wait()
-          end
+      local remain = nyRemainingOf(ny)
+      local now = workspace:GetServerTimeNow()
+      local started = true
+      if type(ny.startsAt) == "number" and now < ny.startsAt then started = false end
+      -- คำนวณโซนปัจจุบันจาก 3 แหล่ง (มุมเข็มจริง / สูตรเวลา / ค่า target ตรงๆ)
+      local zoneNow = nil
+      local handRot = nyDialHandRotation(c)
+      if handRot ~= nil and type(ny.target) == "number" then
+        zoneNow = nyZoneFromAngle(handRot, ny.target, tonumber(ny.green), tonumber(ny.gold))
+      end
+      if not zoneNow and type(ny.startsAt) == "number" and type(ny.period) == "number" and ny.period > 0 and type(ny.target) == "number" then
+        local ang = math.max(0, now - ny.startsAt) * 360 / ny.period % 360
+        zoneNow = nyZoneFromAngle(ang, ny.target, tonumber(ny.green), tonumber(ny.gold))
+      end
+      if not zoneNow and type(ny.period) == "number" and ny.period > 0 and type(ny.endsAt) == "number" and type(ny.target) == "number" then
+        -- ไม่มี startsAt: ถอยจาก endsAt (window = endsAt-startsAt ไม่ทราบ ให้ใช้ remain เทียบ endsAt)
+        local ang = math.max(0, now - (ny.endsAt - (ny.endsAt - ny.startsAt))) * 360 / ny.period % 360
+        zoneNow = nyZoneFromAngle(ang, ny.target, tonumber(ny.green), tonumber(ny.gold))
+      end
+      -- debug ทุก 2 วิให้เห็นใน toast/console ว่าเห็นข้อมูลอะไรบ้าง
+      if os.clock() - lastDebugAt > 2 then
+        lastDebugAt = os.clock()
+        sysLast = string.format("Event: เหลือ %.1fวิ โซน=%s เข็ม=%s target=%s", remain, tostring(zoneNow), tostring(handRot), tostring(ny.target))
+        eventStatusUpdate(string.format("สถานะอีเวนต์: ผนึก %d/3 | เหลือ %.1f วิ | โซนตอนนี้: %s | Perfect %d / Good %d / Miss %d", tonumber(ny.completed or 0) + 1, remain, tostring(zoneNow or "-"), EventSys.perfect, EventSys.good, EventSys.miss))
+        updateSysStatus()
+      end
+      local shouldTap = false
+      if started and remain > 0.25 and os.clock() - lastTapAt > 0.4 then
+        if zoneNow == "perfect" or zoneNow == "good" then
+          shouldTap = true
+        elseif not zoneNow then
+          -- ไม่รู้โซนเลย: กดตอนเหลือ 0.5 วิสุดท้ายเป็นไม้สุดท้าย (ดีกว่าไม่กด)
+          if remain <= 0.6 then shouldTap = true end
         end
-        local c3 = findRunningClient() or client
-        local b3 = c3.b
-        if b3 and b3.id == battleId and not b3.done and b3.ny and b3.ny.open and b3.ny.serial == ny.serial then
-          tappedSerial = ny.serial
-          local res, terr = nyTapOnce(c3, battleId, ny.serial)
-          if res and type(res) == "table" and res.ok and res.result then
-            if res.result.accepted == false and res.result.reason == "ready" then
-              tappedSerial = nil
-            else
-              local z = res.result.zone or res.result.result or res.result.outcome
-              if z == "perfect" then
-                EventSys.perfect = EventSys.perfect + 1
-                sysLast = "Event: Perfect!"
-              elseif z == "good" then
-                EventSys.good = EventSys.good + 1
-                sysLast = "Event: Good"
-              elseif z == "miss" or z == "late" then
-                EventSys.miss = EventSys.miss + 1
-                sysLast = "Event: " .. tostring(z)
-              end
-              eventStatusUpdate(string.format("สถานะอีเวนต์: ผนึก %d/3 | Perfect %d / Good %d / Miss %d | %s", tonumber(b3.ny.completed or 0) + 1, EventSys.perfect, EventSys.good, EventSys.miss, sysLast))
-              updateSysStatus()
-            end
-          elseif terr then
-            tappedSerial = nil
-            task.wait(0.3)
-          end
-        end
-      else
+      end
+      if shouldTap then
         tappedSerial = ny.serial
+        lastTapAt = os.clock()
+        local res, terr = nyTapOnce(c, battleId, ny.serial)
+        if res and type(res) == "table" and res.ok and res.result then
+          if res.result.accepted == false and res.result.reason == "ready" then
+            tappedSerial = nil
+          else
+            local z = res.result.zone or res.result.result or res.result.outcome or zoneNow
+            if z == "perfect" then
+              EventSys.perfect = EventSys.perfect + 1
+              sysLast = "Event: Perfect!"
+            elseif z == "good" then
+              EventSys.good = EventSys.good + 1
+              sysLast = "Event: Good"
+            elseif z == "miss" or z == "late" then
+              EventSys.miss = EventSys.miss + 1
+              sysLast = "Event: " .. tostring(z)
+            end
+            eventStatusUpdate(string.format("สถานะอีเวนต์: ผนึก %d/3 | %s | Perfect %d / Good %d / Miss %d", tonumber(ny.completed or 0) + 1, sysLast, EventSys.perfect, EventSys.good, EventSys.miss))
+            updateSysStatus()
+          end
+        elseif terr then
+          tappedSerial = nil
+          task.wait(0.3)
+        end
       end
     end
     if os.clock() - guardStart > 240 then break end
-    task.wait(0.05)
+    task.wait()
   end
   local w = 0
   while w < 10 do
