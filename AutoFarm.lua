@@ -1,5 +1,5 @@
 -- ============================================================
--- DKHUB ManhwaPixel Auto Farm v3.6 (script ปกติ ไฟล์เดียว)
+-- DKHUB ManhwaPixel Auto Farm v3.7 (script ปกติ ไฟล์เดียว)
 -- รันปุ๊บ UI ขึ้นทันที ไม่ต้องรอเกมโหลด
 --
 -- วิธีรัน (วางใน executor แล้ว execute):
@@ -21,6 +21,7 @@
 -- v3.4 แก้บั๊กชื่อฟังก์ชันไม่ตรง (เธรด Event ตายเงียบ) + กดปุ่ม STOP หน้าปัดโดยตรง + วนรอบต่ออัตโนมัติ
 -- v3.5 Auto Event ขับจากหน้าปัดเกมโดยตรง (NOW!/สีปุ่ม/มุมเข็ม) + จำลองคลิกปุ่ม STOP + ยิงซ้ำจนผนึกผ่าน + เปิดสวิตช์กลางแบทเทิลได้
 -- v3.6 Auto Event กดเฉพาะโซนเขียว (Perfect) เท่านั้น ไม่กดเหลืองแล้ว + ปุ่มตั้งค่าโซนเป้าหมายในแท็บ Event
+-- v3.7 แก้ Auto Event ไม่กดเลย: นัดเวลากดกลางโซนเขียวจากสูตร startsAt/period/target โดยตรง ไม่พึ่งการอ่านหน้าปัดเป็นหลัก
 -- ============================================================
 
 local Players = game:GetService("Players")
@@ -1517,12 +1518,54 @@ local function runEventBattle(client, generation)
     battleId = battle.id
   end
   eventStatusUpdate(string.format("สถานะอีเวนต์: กำลังสู้กับเมริเดียน (โหมด %s) ...", tostring(Settings.eventTier)))
-  local attemptSerial = nil
+  -- v3.7: กดจากสูตรเวลาเกมโดยตรง นัดเวลากดตอนเข็มอยู่กลางโซนเขียว (target) เป๊ะ ๆ
+  -- angle(t) = (t - startsAt) * 360 / period % 360  =>  เวลากดครั้งถัดไป = startsAt + (target/360)*period + k*period
+  -- ไม่พึ่งการอ่านหน้าปัดเป็นหลัก (หน้าปัดอ่านไว้แค่ fallback/debug) กันอาการ "ไม่กดเลย"
+  local planSerial = nil
+  local planTime = nil
+  local planKind = nil
   local countedSerial = nil
-  local attempts = 0
-  local lastTapAt = 0
-  local guardStart = os.clock()
+  local tappedSerial = nil
   local lastDebugAt = 0
+  local guardStart = os.clock()
+  local function doTap(c, bid, serial, kindLabel)
+    if tappedSerial == serial then return end
+    tappedSerial = serial
+    local inf = nyDialInfo(c)
+    nyPressStopButton(c, inf)
+    local res, terr = nyTapOnce(c, bid, serial)
+    if res and type(res) == "table" and res.ok and res.result then
+      if res.result.accepted == false and res.result.reason == "ready" then
+        tappedSerial = nil
+        sysLast = "Event: กดเร็วไป (ready) รอจังหวะถัดไป"
+        task.wait(0.15)
+        return
+      end
+      if countedSerial ~= serial then
+        countedSerial = serial
+        local z = res.result.zone or res.result.result or res.result.outcome
+        if z == "perfect" then
+          EventSys.perfect = EventSys.perfect + 1
+          sysLast = "Event: Perfect!"
+        elseif z == "good" then
+          EventSys.good = EventSys.good + 1
+          sysLast = "Event: Good (" .. tostring(kindLabel) .. ")"
+        elseif z == "miss" or z == "late" then
+          EventSys.miss = EventSys.miss + 1
+          sysLast = "Event: " .. tostring(z) .. " (" .. tostring(kindLabel) .. ")"
+        else
+          sysLast = "Event: กดแล้ว (" .. tostring(kindLabel) .. ")"
+        end
+        local bb = c and c.b
+        eventStatusUpdate(string.format("สถานะอีเวนต์: ผนึก %d/3 | %s | Perfect %d / Good %d / Miss %d", tonumber(bb and bb.ny and bb.ny.completed or 0) + 1, sysLast, EventSys.perfect, EventSys.good, EventSys.miss))
+        updateSysStatus()
+      end
+    elseif terr then
+      tappedSerial = nil
+      sysLast = "Event: กดไม่ผ่าน " .. tostring(terr)
+      task.wait(0.15)
+    end
+  end
   while EventSys.on and EventSys.generation == generation do
     local c = findRunningClient() or client
     client = c
@@ -1536,96 +1579,94 @@ local function runEventBattle(client, generation)
       break
     end
     local ny = b.ny
+    local serial = nil
+    if dial and dial.serial ~= nil then serial = dial.serial end
+    if serial == nil and ny then serial = ny.serial end
     local info = nyDialInfo(c)
-    local dialSerial = nil
-    if dial and dial.serial ~= nil then dialSerial = dial.serial end
-    if dialSerial == nil and ny then dialSerial = ny.serial end
     local remain = nyRemainingOf(ny)
     if (not remain or remain == 0) and info and info.remainText then remain = info.remainText end
-    -- โซนตอนนี้จากมุมเข็มจริงเทียบ target
-    local zoneNow = nil
-    local handRot = info and info.handRot or nil
-    if handRot ~= nil and ny and type(ny.target) == "number" then
-      zoneNow = nyZoneFromAngle(handRot, ny.target, tonumber(ny.green), tonumber(ny.gold))
-    end
-    -- โซนจากสูตรเวลา (ถ้าไม่มีมุมเข็ม/target)
-    if not zoneNow and ny and type(ny.startsAt) == "number" and type(ny.period) == "number" and ny.period > 0 and type(ny.target) == "number" then
-      local ang = math.max(0, workspace:GetServerTimeNow() - ny.startsAt) * 360 / ny.period % 360
-      zoneNow = nyZoneFromAngle(ang, ny.target, tonumber(ny.green), tonumber(ny.gold))
-    end
-    -- โซนจากตัวหน้าปัดเกมเอง: ข้อความสถานะ NOW! หรือปุ่ม STOP เป็นสีเขียว (ปุ่ม STOP สีเขียวทั้ง perfect/good แยกไม่ได้ ต้องดูสีข้อความสถานะ/มุมเข็มประกอบ)
-    local uiNow = false
-    local uiPerfect = false
-    local uiGood = false
-    if info then
-      if info.statusText and (info.statusText:find("NOW") or info.statusText:find("กดเลย")) then uiNow = true end
-      if info.buttonInZone then uiNow = true end
-    end
-    local uiZone = nyZoneFromStatusColor(c, info)
-    if uiZone == "perfect" then uiPerfect = true elseif uiZone == "good" then uiGood = true end
-    local perfectNow = (zoneNow == "perfect") or uiPerfect
-    local goodNow = (zoneNow == "good" and not perfectNow) or uiGood
-    if zoneNow == "perfect" then goodNow = false end
-    if uiPerfect then goodNow = false end
-    local inZone = uiNow or zoneNow == "perfect" or zoneNow == "good"
-    local shouldTap = false
-    if eventPerfectOnly() then
-      -- โหมดกดเฉพาะเขียว (Perfect): กดเฉพาะตอนเข็มอยู่โซนเขียวจริงเท่านั้น ไม่กดเหลือง/แดง/หมดเวลา
-      shouldTap = perfectNow
-    else
-      shouldTap = inZone
-    end
-    if dialSerial ~= attemptSerial then
-      attemptSerial = dialSerial
-      attempts = 0
-    end
-    -- debug ทุก 1 วิให้เห็นว่าสคริปต์เห็นอะไรจากหน้าปัดบ้าง
-    if os.clock() - lastDebugAt > 1 then
-      lastDebugAt = os.clock()
-      sysLast = string.format("Event: เหลือ %s วิ โซน=%s เข็ม=%s ปุ่ม=%s สถานะ=%s", tostring(remain), tostring(zoneNow), tostring(handRot), tostring(info and info.buttonText), tostring(info and info.statusText))
-      eventStatusUpdate(string.format("สถานะอีเวนต์: ผนึก %d/3 | เหลือ %s วิ | โซน: %s | เป้าหมาย: %s | เข็ม: %s | สถานะหน้าปัด: %s | Perfect %d / Good %d / Miss %d", tonumber(ny and ny.completed or 0) + 1, tostring(remain), tostring(perfectNow and "perfect (เขียว)" or (goodNow and "good (เหลือง)" or (zoneNow or (uiNow and "in-zone(UI)" or "-")))), eventPerfectOnly() and "เฉพาะเขียว" or "เขียว+เหลือง", tostring(handRot), tostring(info and info.statusText or "-"), EventSys.perfect, EventSys.good, EventSys.miss))
-      updateSysStatus()
-    end
-    -- ผนึกนี้ถูกตัดสินแล้วหรือยัง (เซิร์ฟเวอร์ส่ง lastResult กลับมา)
+    local now = workspace:GetServerTimeNow()
+    local hasTiming = ny and type(ny.startsAt) == "number" and type(ny.endsAt) == "number" and type(ny.period) == "number" and ny.period > 0 and type(ny.target) == "number"
     local resolved = false
-    if ny and ny.lastResult ~= nil and dialSerial ~= nil and ny.feedbackSerial == dialSerial then
+    if ny and ny.lastResult ~= nil and serial ~= nil and ny.feedbackSerial == serial then
       resolved = true
     end
-    if not resolved and dialSerial ~= nil and attempts < 8 and os.clock() - lastTapAt > 0.35 then
-      local lastChance = (not eventPerfectOnly()) and remain ~= nil and remain > 0 and remain <= 0.6 and attempts == 0 and inZone
-      if shouldTap or lastChance then
-        attempts = attempts + 1
-        lastTapAt = os.clock()
-        nyPressStopButton(c, info)
-        local res, terr = nyTapOnce(c, battleId, dialSerial)
-        if res and type(res) == "table" and res.ok and res.result then
-          if res.result.accepted == false and res.result.reason == "ready" then
-            attempts = attempts - 1
-            task.wait(0.2)
-          elseif countedSerial ~= dialSerial then
-            countedSerial = dialSerial
-            local z = res.result.zone or res.result.result or res.result.outcome or zoneNow
-            if z == "perfect" then
-              EventSys.perfect = EventSys.perfect + 1
-              sysLast = "Event: Perfect!"
-            elseif z == "good" then
-              EventSys.good = EventSys.good + 1
-              sysLast = "Event: Good"
-            elseif z == "miss" or z == "late" then
-              EventSys.miss = EventSys.miss + 1
-              sysLast = "Event: " .. tostring(z)
-            end
-            eventStatusUpdate(string.format("สถานะอีเวนต์: ผนึก %d/3 | %s | Perfect %d / Good %d / Miss %d", tonumber(ny and ny.completed or 0) + 1, sysLast, EventSys.perfect, EventSys.good, EventSys.miss))
-            updateSysStatus()
-          end
-        elseif terr then
-          attempts = attempts - 1
-          task.wait(0.2)
+    local perfectOnly = eventPerfectOnly()
+    local tapKind = nil
+    local targetTime = nil
+    if serial ~= nil and not resolved and ny and ny.open then
+      if hasTiming then
+        -- เวลากลางโซนเขียวครั้งถัดไป (และครั้งก่อนหน้า เผื่อเปิดสวิตช์กลางไฟต์แล้วเข็มเลยมา)
+        local period = ny.period
+        local target = ny.target
+        local base = ny.startsAt + (target / 360) * period
+        local k = math.floor((now - base) / period)
+        local cand = base + k * period
+        if cand < now - 0.05 then cand = cand + period end
+        local candPrev = cand - period
+        if candPrev >= now - 0.05 and candPrev < cand then cand = candPrev end
+        if planSerial ~= serial then
+          planSerial = serial
+          planTime = cand
+          planKind = "perfect"
         end
+        -- ถ้าแผนเดิมเลยกลางเขียวไปแล้วแต่ยังไม่ resolved ให้เลื่อนไปรอบเข็มถัดไป
+        if planTime and now > planTime + 0.25 and now < ny.endsAt - 0.3 then
+          planTime = planTime + period
+        end
+        if planTime and now >= planTime - 0.02 and now < ny.endsAt then
+          tapKind = "perfect"
+          targetTime = planTime
+        elseif not perfectOnly and remain and remain > 0 and remain <= 0.9 and tappedSerial ~= serial then
+          -- โหมดเขียว+เหลือง: ใกล้หมดเวลาแล้วยังไม่กด ให้กดกันพลาดไปเลย (เฉพาะเมื่อเปิดโหมดนี้)
+          tapKind = "good-fallback"
+          targetTime = now
+        end
+      else
+        -- ไม่มีข้อมูลเวลาใน ny: fallback จากหน้าปัดเกม (สีข้อความสถานะ/มุมเข็ม) - โหมดเฉพาะเขียวใช้เฉพาะ perfect
+        local uiZone = nyZoneFromStatusColor(c, info)
+        local handRot = info and info.handRot or nil
+        local zoneNow = nil
+        if handRot ~= nil and ny and type(ny.target) == "number" then
+          zoneNow = nyZoneFromAngle(handRot, ny.target, tonumber(ny.green), tonumber(ny.gold))
+        end
+        if perfectOnly then
+          if uiZone == "perfect" or zoneNow == "perfect" then tapKind = "perfect-ui" end
+        else
+          if uiZone == "perfect" or zoneNow == "perfect" then
+            tapKind = "perfect-ui"
+          elseif uiZone == "good" or zoneNow == "good" or (info and info.buttonInZone) then
+            tapKind = "good-ui"
+          elseif remain and remain > 0 and remain <= 0.9 then
+            tapKind = "good-fallback"
+          end
+        end
+        targetTime = now
       end
     end
+    if os.clock() - lastDebugAt > 1 then
+      lastDebugAt = os.clock()
+      local zoneTxt = "-"
+      if hasTiming then
+        local ang = math.max(0, now - ny.startsAt) * 360 / ny.period % 360
+        zoneTxt = nyZoneFromAngle(ang, ny.target, tonumber(ny.green), tonumber(ny.gold))
+      end
+      local uiZoneDbg = nyZoneFromStatusColor(c, info)
+      sysLast = string.format("Event: เหลือ %s วิ โซน=%s ui=%s แผน=%s", tostring(remain), tostring(zoneTxt), tostring(uiZoneDbg), tostring(planTime and string.format("%.2f", planTime - now) or "-"))
+      eventStatusUpdate(string.format("สถานะอีเวนต์: ผนึก %d/3 | เหลือ %s วิ | โซนเวลา: %s | นัดกดเขียวอีก: %s วิ | เป้าหมาย: %s | Perfect %d / Good %d / Miss %d", tonumber(ny and ny.completed or 0) + 1, tostring(remain), tostring(zoneTxt), tostring(planTime and string.format("%.2f", math.max(0, planTime - now)) or "-"), perfectOnly and "เฉพาะเขียว" or "เขียว+เหลือง", EventSys.perfect, EventSys.good, EventSys.miss))
+      updateSysStatus()
+    end
+    if tapKind and serial ~= nil and tappedSerial ~= serial then
+      doTap(c, battleId, serial, tapKind)
+    end
     if os.clock() - guardStart > 240 then break end
-    task.wait()
+    -- หน่วงสั้น ๆ ตอนใกล้เวลานัดกด เพื่อให้กดตรงจังหวะที่สุด
+    local sleepT = 0.03
+    if planTime and serial ~= nil and planSerial == serial then
+      local dt = planTime - now
+      if dt > 0 and dt < 0.3 then sleepT = 0.005 end
+    end
+    task.wait(sleepT)
   end
   local w = 0
   while w < 10 do
@@ -1655,7 +1696,7 @@ local function runEventBattle(client, generation)
   if gotSecret and Settings.webhookEnabled and Settings.whEventSecret then
     sendWebhook("ได้ของ Secret จากอีเวนต์ชั่วโมงสุดท้าย!", string.format("โหมด: %s\nได้: %s\nPerfect %d / Good %d / Miss %d", tostring(Settings.eventTier), dropsText, EventSys.perfect, EventSys.good, EventSys.miss), 16753920)
   elseif Settings.webhookEnabled and Settings.whEvent then
-    sendWebhook(isWin and "Auto Event ชนะเมริเดียน" or "Auto Event จบรอบ (แพ้)", string.format("โหมด: %s\nของที่ได้: %s\nจบ %d รอบ (ชนะ %d)", tostring(Settings.eventTier), dropsText ~= "" and dropsText or "-", EventSys.runs + 1, EventSys.wins + (isWin and 1 or 0)), isWin and 3066993 or 15158332)
+    sendWebhook(isWin and "Auto Event ชนะเมริเดียน" or "Auto Event จบรอบ (แพ้)", string.format("โหมด: %s\nของที่ได้: %s\nจบ %d รอบ (แพ้)", tostring(Settings.eventTier), dropsText ~= "" and dropsText or "-", EventSys.runs + 1, EventSys.wins + (isWin and 1 or 0)), isWin and 3066993 or 15158332)
   end
   local c4 = findRunningClient() or client
   if c4.p and type(c4.p.nyPendingGear) == "table" and #c4.p.nyPendingGear > 0 then
