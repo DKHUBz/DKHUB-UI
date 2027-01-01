@@ -1,5 +1,5 @@
 -- ============================================================
--- DKHUB ManhwaPixel Auto Farm v3.5 (script ปกติ ไฟล์เดียว)
+-- DKHUB ManhwaPixel Auto Farm v3.6 (script ปกติ ไฟล์เดียว)
 -- รันปุ๊บ UI ขึ้นทันที ไม่ต้องรอเกมโหลด
 --
 -- วิธีรัน (วางใน executor แล้ว execute):
@@ -20,6 +20,7 @@
 -- v3.3 แก้ Auto Event ไม่กด: กดเข็มแบบเรียลไทม์จากมุมเข็มจริงของเกม + สูตรเวลา + fallback ทุกชั้น
 -- v3.4 แก้บั๊กชื่อฟังก์ชันไม่ตรง (เธรด Event ตายเงียบ) + กดปุ่ม STOP หน้าปัดโดยตรง + วนรอบต่ออัตโนมัติ
 -- v3.5 Auto Event ขับจากหน้าปัดเกมโดยตรง (NOW!/สีปุ่ม/มุมเข็ม) + จำลองคลิกปุ่ม STOP + ยิงซ้ำจนผนึกผ่าน + เปิดสวิตช์กลางแบทเทิลได้
+-- v3.6 Auto Event กดเฉพาะโซนเขียว (Perfect) เท่านั้น ไม่กดเหลืองแล้ว + ปุ่มตั้งค่าโซนเป้าหมายในแท็บ Event
 -- ============================================================
 
 local Players = game:GetService("Players")
@@ -90,6 +91,7 @@ local Settings = {
 	eventTier = "ราตรี (375K)",
 	eventMaxRuns = 0,
 	eventLoop = true,
+	eventPerfectOnly = true,
 	whEvent = true,
 	whEventSecret = true,
 }
@@ -222,7 +224,7 @@ local function importConfig()
 		applyAccent(Color3.fromRGB(math.clamp(a[1], 0, 255), math.clamp(a[2], 0, 255), math.clamp(a[3], 0, 255)))
 	end
 	if data.antiafk ~= nil and Controls.antiafk then Controls.antiafk.set(data.antiafk == true) end
-	for _, key in ipairs({ "farmMode", "farmStoryMode", "farmMaxRuns", "farmStopOnLose", "farmDelay", "autoBattle", "autoSalvage", "autoUlt", "autoAwaken", "awakenScope", "gearSellGrade", "gearProtectSX", "autoEquip", "equipMode", "summonTier", "summonCount", "summonFree", "summonFreeOnly", "summonStopDivine", "summonStopMythic", "webhookEnabled", "webhookUrl", "whFarm", "whRare", "whAwaken", "whLevel", "eventTier", "eventMaxRuns", "eventLoop", "whEvent", "whEventSecret" }) do
+	for _, key in ipairs({ "farmMode", "farmStoryMode", "farmMaxRuns", "farmStopOnLose", "farmDelay", "autoBattle", "autoSalvage", "autoUlt", "autoAwaken", "awakenScope", "gearSellGrade", "gearProtectSX", "autoEquip", "equipMode", "summonTier", "summonCount", "summonFree", "summonFreeOnly", "summonStopDivine", "summonStopMythic", "webhookEnabled", "webhookUrl", "whFarm", "whRare", "whAwaken", "whLevel", "eventTier", "eventMaxRuns", "eventLoop", "eventPerfectOnly", "whEvent", "whEventSecret" }) do
 		if data[key] ~= nil then Settings[key] = data[key] end
 	end
 	if notify then notify("โหลด config แล้ว") end
@@ -1359,6 +1361,36 @@ local function nyZoneFromAngle(angleDeg, target, green, gold)
   return "miss"
 end
 
+-- อ่านสีข้อความสถานะของเกม: เขียวอ่อน 51F3AD = perfect, เหลือง FFE268 = good (แยกเขียว/เหลืองได้แม้ปุ่ม STOP ใช้สีเดียวกัน)
+local function nyZoneFromStatusColor(client, info)
+  local st = nil
+  if info and info.statusColor then
+    st = info.statusColor
+  elseif client then
+    local okS, node = pcall(function()
+      local dial = client.nyDial
+      local shade = dial and dial.shade
+      if not shade and client.gui then shade = client.gui:FindFirstChild("NYClock", true) end
+      if not shade then return nil end
+      return shade:FindFirstChild("Status", true)
+    end)
+    if okS and node then
+      local okC, col = pcall(function() return node.TextColor3 end)
+      if okC then st = col end
+    end
+  end
+  if not st then return nil end
+  local r, g, b = st.R, st.G, st.B
+  -- perfect = 51F3AD (เขียวอมฟ้า: G สูงสุด, B สูงกว่า R มาก) / good = FFE268 (เหลือง: R สูงสุดใกล้ G)
+  if g > r and b > r + 0.15 then return "perfect" end
+  if r > 0.85 and g > 0.7 and b < 0.65 then return "good" end
+  return nil
+end
+
+local function eventPerfectOnly()
+  return Settings.eventPerfectOnly ~= false
+end
+
 local function nyRemainingOf(ny)
   if not ny then return 0 end
   if type(ny.remaining) == "number" then return ny.remaining end
@@ -1370,7 +1402,7 @@ end
 
 -- อ่านข้อมูลจากหน้าปัดเกมโดยตรง: ปุ่ม STOP / เข็ม / ข้อความสถานะ / เวลาที่เหลือ
 local function nyDialInfo(client)
-  local info = { shade = nil, button = nil, buttonText = nil, buttonInZone = false, handRot = nil, statusText = nil, remainText = nil }
+  local info = { shade = nil, button = nil, buttonText = nil, buttonInZone = false, handRot = nil, statusText = nil, statusColor = nil, remainText = nil }
   if not client or not client.gui then return info end
   local dial = client.nyDial
   local shade = dial and dial.shade
@@ -1400,6 +1432,8 @@ local function nyDialInfo(client)
   if okS and st then
     local okST, t = pcall(function() return st.Text end)
     if okST then info.statusText = t end
+    local okSC, c = pcall(function() return st.TextColor3 end)
+    if okSC then info.statusColor = c end
   end
   local okRm, rm = pcall(function() return shade:FindFirstChild("Remaining", true) end)
   if okRm and rm then
@@ -1519,13 +1553,28 @@ local function runEventBattle(client, generation)
       local ang = math.max(0, workspace:GetServerTimeNow() - ny.startsAt) * 360 / ny.period % 360
       zoneNow = nyZoneFromAngle(ang, ny.target, tonumber(ny.green), tonumber(ny.gold))
     end
-    -- โซนจากตัวหน้าปัดเกมเอง: ข้อความสถานะ NOW! หรือปุ่ม STOP เป็นสีเขียว
+    -- โซนจากตัวหน้าปัดเกมเอง: ข้อความสถานะ NOW! หรือปุ่ม STOP เป็นสีเขียว (ปุ่ม STOP สีเขียวทั้ง perfect/good แยกไม่ได้ ต้องดูสีข้อความสถานะ/มุมเข็มประกอบ)
     local uiNow = false
+    local uiPerfect = false
+    local uiGood = false
     if info then
       if info.statusText and (info.statusText:find("NOW") or info.statusText:find("กดเลย")) then uiNow = true end
       if info.buttonInZone then uiNow = true end
     end
+    local uiZone = nyZoneFromStatusColor(c, info)
+    if uiZone == "perfect" then uiPerfect = true elseif uiZone == "good" then uiGood = true end
+    local perfectNow = (zoneNow == "perfect") or uiPerfect
+    local goodNow = (zoneNow == "good" and not perfectNow) or uiGood
+    if zoneNow == "perfect" then goodNow = false end
+    if uiPerfect then goodNow = false end
     local inZone = uiNow or zoneNow == "perfect" or zoneNow == "good"
+    local shouldTap = false
+    if eventPerfectOnly() then
+      -- โหมดกดเฉพาะเขียว (Perfect): กดเฉพาะตอนเข็มอยู่โซนเขียวจริงเท่านั้น ไม่กดเหลือง/แดง/หมดเวลา
+      shouldTap = perfectNow
+    else
+      shouldTap = inZone
+    end
     if dialSerial ~= attemptSerial then
       attemptSerial = dialSerial
       attempts = 0
@@ -1534,7 +1583,7 @@ local function runEventBattle(client, generation)
     if os.clock() - lastDebugAt > 1 then
       lastDebugAt = os.clock()
       sysLast = string.format("Event: เหลือ %s วิ โซน=%s เข็ม=%s ปุ่ม=%s สถานะ=%s", tostring(remain), tostring(zoneNow), tostring(handRot), tostring(info and info.buttonText), tostring(info and info.statusText))
-      eventStatusUpdate(string.format("สถานะอีเวนต์: ผนึก %d/3 | เหลือ %s วิ | โซน: %s | เข็ม: %s | สถานะหน้าปัด: %s | Perfect %d / Good %d / Miss %d", tonumber(ny and ny.completed or 0) + 1, tostring(remain), tostring(zoneNow or (uiNow and "in-zone(UI)" or "-")), tostring(handRot), tostring(info and info.statusText or "-"), EventSys.perfect, EventSys.good, EventSys.miss))
+      eventStatusUpdate(string.format("สถานะอีเวนต์: ผนึก %d/3 | เหลือ %s วิ | โซน: %s | เป้าหมาย: %s | เข็ม: %s | สถานะหน้าปัด: %s | Perfect %d / Good %d / Miss %d", tonumber(ny and ny.completed or 0) + 1, tostring(remain), tostring(perfectNow and "perfect (เขียว)" or (goodNow and "good (เหลือง)" or (zoneNow or (uiNow and "in-zone(UI)" or "-")))), eventPerfectOnly() and "เฉพาะเขียว" or "เขียว+เหลือง", tostring(handRot), tostring(info and info.statusText or "-"), EventSys.perfect, EventSys.good, EventSys.miss))
       updateSysStatus()
     end
     -- ผนึกนี้ถูกตัดสินแล้วหรือยัง (เซิร์ฟเวอร์ส่ง lastResult กลับมา)
@@ -1543,8 +1592,8 @@ local function runEventBattle(client, generation)
       resolved = true
     end
     if not resolved and dialSerial ~= nil and attempts < 8 and os.clock() - lastTapAt > 0.35 then
-      local lastChance = (remain ~= nil and remain > 0 and remain <= 0.6 and attempts == 0)
-      if inZone or lastChance then
+      local lastChance = (not eventPerfectOnly()) and remain ~= nil and remain > 0 and remain <= 0.6 and attempts == 0 and inZone
+      if shouldTap or lastChance then
         attempts = attempts + 1
         lastTapAt = os.clock()
         nyPressStopButton(c, info)
@@ -1630,7 +1679,7 @@ local function setAutoEvent(on)
   EventSys.perfect = 0
   EventSys.good = 0
   EventSys.miss = 0
-  dkNotify("เปิด Auto Event ชั่วโมงสุดท้ายแล้ว (โหมด " .. tostring(Settings.eventTier) .. ")")
+  dkNotify("เปิด Auto Event ชั่วโมงสุดท้ายแล้ว (โหมด " .. tostring(Settings.eventTier) .. (eventPerfectOnly() and " / กดเฉพาะเขียว Perfect" or " / กดเขียว+เหลือง") .. ")")
   task.spawn(function()
     local client = waitForClientProfile(60)
     if not client or not client.p then
@@ -2268,6 +2317,9 @@ local PAGES = {
     { type = "toggle", id = "eventEnabled", name = "Auto Event (กดเข็มอัตโนมัติ + วนรอบ)", ready = true, callback = function(state)
       Settings.eventEnabled = state
       setAutoEvent(state)
+    end },
+    { type = "toggle", id = "eventPerfectOnly", name = "กดเฉพาะโซนเขียว (Perfect) ไม่กดเหลือง", ready = true, callback = function(state)
+      Settings.eventPerfectOnly = state
     end },
     { type = "dropdown", name = "โหมดอีเวนต์", options = { "ราตรี (375K)", "ฝึกซ้อม (200K)", "เที่ยงคืน (525K)" }, callback = function(value)
       Settings.eventTier = value
