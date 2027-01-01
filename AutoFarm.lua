@@ -1,5 +1,5 @@
 -- ============================================================
--- DKHUB ManhwaPixel Auto Farm v3.3 (script ปกติ ไฟล์เดียว)
+-- DKHUB ManhwaPixel Auto Farm v3.4 (script ปกติ ไฟล์เดียว)
 -- รันปุ๊บ UI ขึ้นทันที ไม่ต้องรอเกมโหลด
 --
 -- วิธีรัน (วางใน executor แล้ว execute):
@@ -18,6 +18,7 @@
 -- v3.1 เพิ่ม: Auto Event ชั่วโมงสุดท้าย (NY Last Hour / Meridian) กดเข็มตรงโซนอัตโนมัติ
 -- v3.2 แก้: หา GameClient แบบทนทาน (หลายชั้น + วนรอ profile) เครื่องที่ getgc ใช้ไม่ได้ก็กดได้
 -- v3.3 แก้ Auto Event ไม่กด: กดเข็มแบบเรียลไทม์จากมุมเข็มจริงของเกม + สูตรเวลา + fallback ทุกชั้น
+-- v3.4 แก้บั๊กชื่อฟังก์ชันไม่ตรง (เธรด Event ตายเงียบ) + กดปุ่ม STOP หน้าปัดโดยตรง + วนรอบต่ออัตโนมัติ
 -- ============================================================
 
 local Players = game:GetService("Players")
@@ -1335,14 +1336,14 @@ local function nyDialHandRotation(client)
   local dial = client.nyDial
   local shade = dial and dial.shade
   if not shade then
-    local g = client.gui:FindFirstChild("NYClock", true)
-    shade = g
+    local ok, g = pcall(function() return client.gui:FindFirstChild("NYClock", true) end)
+    if ok then shade = g end
   end
   if not shade then return nil end
-  local hand = shade:FindFirstChild("Hand", true)
-  if not hand then return nil end
-  local ok, rot = pcall(function() return hand.Rotation end)
-  if ok and type(rot) == "number" then return rot end
+  local ok2, hand = pcall(function() return shade:FindFirstChild("Hand", true) end)
+  if not ok2 or not hand then return nil end
+  local ok3, rot = pcall(function() return hand.Rotation end)
+  if ok3 and type(rot) == "number" then return rot end
   return nil
 end
 
@@ -1363,7 +1364,44 @@ local function nyRemainingOf(ny)
   return 0
 end
 
-local function runEventBattleV33(client, generation)
+-- กดปุ่ม STOP บนหน้าปัดเกมโดยตรง (จำลองคลิก) - ใช้ได้แม้ InvokeServer ตรงจะไม่ได้ผล
+local function nyPressStopButton(client)
+  if not client or not client.gui then return false end
+  local dial = client.nyDial
+  local shade = dial and dial.shade
+  if not shade then
+    local ok, g = pcall(function() return client.gui:FindFirstChild("NYClock", true) end)
+    if ok then shade = g end
+  end
+  if not shade then return false end
+  local btn = shade:FindFirstChild("StopClock", true)
+  if not btn then return false end
+  -- ลองยิง InputBegan ให้ปุ่ม (เกมฟัง UserInputType Touch/MouseButton1)
+  local fired = false
+  pcall(function()
+    if btn:IsA("GuiButton") then
+      -- จำลองการกดผ่าน MouseButton1Click ของปุ่มโดยตรงถ้ามี
+      for _, conn in ipairs(getconnections and getconnections(btn.MouseButton1Click) or {}) do
+        pcall(function() conn:Fire(btn) end)
+        fired = true
+      end
+    end
+  end)
+  if fired then return true end
+  -- ทางสำรอง: ส่ง InputBegan ผ่าน VirtualInputManager ถ้ามี
+  pcall(function()
+    local vim = game:GetService("VirtualInputManager")
+    local p = btn.AbsolutePosition
+    local s = btn.AbsoluteSize
+    local cx, cy = p.X + s.X / 2, p.Y + s.Y / 2
+    vim:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+    vim:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+    fired = true
+  end)
+  return fired
+end
+
+local function runEventBattle(client, generation)
   local tier = EVENT_TIERS[Settings.eventTier] or 2
   local p = client.p
   local team = p and p.teams and p.teams[p.teamSlot]
@@ -1371,8 +1409,9 @@ local function runEventBattleV33(client, generation)
     return "error", "ทีมปัจจุบันมีไม่ครบ 4 คน (อีเวนต์ต้องใช้ทีม 4 คน) - จัดทีมก่อน"
   end
   local errMsg = nil
+  local startOk = false
   pcall(function()
-    client:Request("NyeStart", { tier = tier }, function() end, function(m) errMsg = tostring(m) end)
+    client:Request("NyeStart", { tier = tier }, function() startOk = true end, function(m) errMsg = tostring(m) end)
   end)
   local waited = 0
   while waited < 8 do
@@ -1406,7 +1445,7 @@ local function runEventBattleV33(client, generation)
       local now = workspace:GetServerTimeNow()
       local started = true
       if type(ny.startsAt) == "number" and now < ny.startsAt then started = false end
-      -- คำนวณโซนปัจจุบันจาก 3 แหล่ง (มุมเข็มจริง / สูตรเวลา / ค่า target ตรงๆ)
+      -- โซนตอนนี้: 1) มุมเข็มจริงจากหน้าปัด 2) สูตรเวลา startsAt/period
       local zoneNow = nil
       local handRot = nyDialHandRotation(c)
       if handRot ~= nil and type(ny.target) == "number" then
@@ -1416,12 +1455,6 @@ local function runEventBattleV33(client, generation)
         local ang = math.max(0, now - ny.startsAt) * 360 / ny.period % 360
         zoneNow = nyZoneFromAngle(ang, ny.target, tonumber(ny.green), tonumber(ny.gold))
       end
-      if not zoneNow and type(ny.period) == "number" and ny.period > 0 and type(ny.endsAt) == "number" and type(ny.target) == "number" then
-        -- ไม่มี startsAt: ถอยจาก endsAt (window = endsAt-startsAt ไม่ทราบ ให้ใช้ remain เทียบ endsAt)
-        local ang = math.max(0, now - (ny.endsAt - (ny.endsAt - ny.startsAt))) * 360 / ny.period % 360
-        zoneNow = nyZoneFromAngle(ang, ny.target, tonumber(ny.green), tonumber(ny.gold))
-      end
-      -- debug ทุก 2 วิให้เห็นใน toast/console ว่าเห็นข้อมูลอะไรบ้าง
       if os.clock() - lastDebugAt > 2 then
         lastDebugAt = os.clock()
         sysLast = string.format("Event: เหลือ %.1fวิ โซน=%s เข็ม=%s target=%s", remain, tostring(zoneNow), tostring(handRot), tostring(ny.target))
@@ -1432,16 +1465,19 @@ local function runEventBattleV33(client, generation)
       if started and remain > 0.25 and os.clock() - lastTapAt > 0.4 then
         if zoneNow == "perfect" or zoneNow == "good" then
           shouldTap = true
-        elseif not zoneNow then
-          -- ไม่รู้โซนเลย: กดตอนเหลือ 0.5 วิสุดท้ายเป็นไม้สุดท้าย (ดีกว่าไม่กด)
-          if remain <= 0.6 then shouldTap = true end
+        elseif not zoneNow and remain <= 0.6 then
+          shouldTap = true
         end
       end
       if shouldTap then
         tappedSerial = ny.serial
         lastTapAt = os.clock()
+        local pressed = nyPressStopButton(c)
         local res, terr = nyTapOnce(c, battleId, ny.serial)
-        if res and type(res) == "table" and res.ok and res.result then
+        if not pressed and terr then
+          tappedSerial = nil
+          task.wait(0.3)
+        elseif res and type(res) == "table" and res.ok and res.result then
           if res.result.accepted == false and res.result.reason == "ready" then
             tappedSerial = nil
           else
@@ -1459,9 +1495,6 @@ local function runEventBattleV33(client, generation)
             eventStatusUpdate(string.format("สถานะอีเวนต์: ผนึก %d/3 | %s | Perfect %d / Good %d / Miss %d", tonumber(ny.completed or 0) + 1, sysLast, EventSys.perfect, EventSys.good, EventSys.miss))
             updateSysStatus()
           end
-        elseif terr then
-          tappedSerial = nil
-          task.wait(0.3)
         end
       end
     end
