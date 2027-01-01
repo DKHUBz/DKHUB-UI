@@ -1,5 +1,5 @@
 -- ============================================================
--- DKHUB ManhwaPixel Auto Farm v3.0 (script ปกติ ไฟล์เดียว)
+-- DKHUB ManhwaPixel Auto Farm v3.1 (script ปกติ ไฟล์เดียว)
 -- รันปุ๊บ UI ขึ้นทันที ไม่ต้องรอเกมโหลด
 --
 -- วิธีรัน (วางใน executor แล้ว execute):
@@ -15,6 +15,7 @@
 -- ใช้ StartBattle/AutoRoute ของเกมจริง ของรางวัลตัดสินที่ server
 -- v3 เพิ่ม: Auto Ultimate / Auto Awaken / Auto หาของ (ขายของ+AutoEquipBest)
 --        Auto Summon / Discord Webhook แจ้งเตือน
+-- v3.1 เพิ่ม: Auto Event ชั่วโมงสุดท้าย (NY Last Hour / Meridian) กดเข็มตรงโซนอัตโนมัติ
 -- ============================================================
 
 local Players = game:GetService("Players")
@@ -82,6 +83,11 @@ local Settings = {
 	whRare = true,
 	whAwaken = true,
 	whLevel = false,
+	eventTier = "ราตรี (375K)",
+	eventMaxRuns = 0,
+	eventLoop = true,
+	whEvent = true,
+	whEventSecret = true,
 }
 local Controls = {}
 local notify
@@ -212,7 +218,7 @@ local function importConfig()
 		applyAccent(Color3.fromRGB(math.clamp(a[1], 0, 255), math.clamp(a[2], 0, 255), math.clamp(a[3], 0, 255)))
 	end
 	if data.antiafk ~= nil and Controls.antiafk then Controls.antiafk.set(data.antiafk == true) end
-	for _, key in ipairs({ "farmMode", "farmStoryMode", "farmMaxRuns", "farmStopOnLose", "farmDelay", "autoBattle", "autoSalvage", "autoUlt", "autoAwaken", "awakenScope", "gearSellGrade", "gearProtectSX", "autoEquip", "equipMode", "summonTier", "summonCount", "summonFree", "summonFreeOnly", "summonStopDivine", "summonStopMythic", "webhookEnabled", "webhookUrl", "whFarm", "whRare", "whAwaken", "whLevel" }) do
+	for _, key in ipairs({ "farmMode", "farmStoryMode", "farmMaxRuns", "farmStopOnLose", "farmDelay", "autoBattle", "autoSalvage", "autoUlt", "autoAwaken", "awakenScope", "gearSellGrade", "gearProtectSX", "autoEquip", "equipMode", "summonTier", "summonCount", "summonFree", "summonFreeOnly", "summonStopDivine", "summonStopMythic", "webhookEnabled", "webhookUrl", "whFarm", "whRare", "whAwaken", "whLevel", "eventTier", "eventMaxRuns", "eventLoop", "whEvent", "whEventSecret" }) do
 		if data[key] ~= nil then Settings[key] = data[key] end
 	end
 	if notify then notify("โหลด config แล้ว") end
@@ -545,18 +551,20 @@ local AwakenSys = { on = false, count = 0, generation = 0 }
 local GearSys = { on = false, sold = 0, generation = 0 }
 local EquipSys = { on = false, generation = 0 }
 local SummonSys = { on = false, pulls = 0, generation = 0 }
+local EventSys = { on = false, runs = 0, wins = 0, perfect = 0, good = 0, miss = 0, generation = 0 }
 local sysLast = "ระบบเสริมยังไม่ทำงาน"
 local summonCapture = { units = nil, at = 0 }
 local summonWrapperClient = nil
 
 local function updateSysStatus()
 	if not Controls.sysStatus then return end
-	Controls.sysStatus.Text = string.format("Ultimate: %s (%d ครั้ง) | Awaken: %s (%d ตัว) | Summon: %s (%d ครั้ง) | ขายของแล้ว: %d ชิ้น | Auto Equip: %s\nล่าสุด: %s",
+	Controls.sysStatus.Text = string.format("Ultimate: %s (%d ครั้ง) | Awaken: %s (%d ตัว) | Summon: %s (%d ครั้ง) | ขายของแล้ว: %d ชิ้น | Auto Equip: %s\nEvent: %s (จบ %d รอบ ชนะ %d) | ล่าสุด: %s",
 		UltSys.on and "เปิด" or "ปิด", UltSys.count,
 		AwakenSys.on and "เปิด" or "ปิด", AwakenSys.count,
 		SummonSys.on and "เปิด" or "ปิด", SummonSys.pulls,
 		GearSys.sold,
 		EquipSys.on and "เปิด" or "ปิด",
+		EventSys.on and "เปิด" or "ปิด", EventSys.runs, EventSys.wins,
 		sysLast)
 end
 
@@ -1005,6 +1013,8 @@ local function stopSummon(reason)
 	local wasOn = SummonSys.on
 	SummonSys.on = false
 	SummonSys.generation = SummonSys.generation + 1
+	EventSys.on = false
+	EventSys.generation = EventSys.generation + 1
 	uninstallSummonCapture()
 	if Controls.summonEnabled then Controls.summonEnabled.set(false) end
 	if wasOn or reason then
@@ -1154,6 +1164,276 @@ local function setAutoSummon(on)
 	end)
 	updateSysStatus()
 end
+
+---------------------------------------------------------------- Auto Event (NY Last Hour / Meridian)
+local EVENT_TIERS = {
+  ["ฝึกซ้อม (200K)"] = 1,
+  ["ราตรี (375K)"] = 2,
+  ["เที่ยงคืน (525K)"] = 3,
+}
+local NY_DROP_NAMES = {
+  ny_aster = "แอสเทอร์ (ผนึก)",
+  ny_epoch = "คทาสิ้นยุค",
+  ny_dawn = "โล่รุ่งอรุณ",
+  ore = "Ore",
+  scroll_m = "Scroll (M)",
+  scroll_l = "Scroll (L)",
+  crest = "เหรียญตรา",
+  elementkey = "กุญแจธาตุ",
+}
+
+local function getCommandRemote()
+  local folder = ReplicatedStorage:FindFirstChild("ManhwaPixel")
+  if not folder then return nil end
+  return folder:FindFirstChild("Command")
+end
+
+local function eventStatusUpdate(text)
+  if Controls.eventStatus then Controls.eventStatus.Text = text end
+end
+
+local function stopEvent(reason)
+  local wasOn = EventSys.on
+  EventSys.on = false
+  EventSys.generation = EventSys.generation + 1
+  if Controls.eventEnabled then Controls.eventEnabled.set(false) end
+  if wasOn or reason then
+    sysLast = "Event หยุด: " .. tostring(reason or "manual")
+    eventStatusUpdate(string.format("สถานะอีเวนต์: หยุด (%s) | จบ %d รอบ (ชนะ %d) | Perfect %d / Good %d / Miss %d", tostring(reason or "manual"), EventSys.runs, EventSys.wins, EventSys.perfect, EventSys.good, EventSys.miss))
+    dkNotify("หยุด Auto Event: " .. tostring(reason or "manual") .. " (จบ " .. EventSys.runs .. " รอบ)")
+    if Settings.webhookEnabled and Settings.whEvent then
+      sendWebhook("Auto Event หยุด", string.format("หยุด: %s\nจบ %d รอบ (ชนะ %d)\nPerfect %d / Good %d / Miss %d", tostring(reason or "manual"), EventSys.runs, EventSys.wins, EventSys.perfect, EventSys.good, EventSys.miss), 15158332)
+    end
+  end
+  updateSysStatus()
+end
+
+local function computeTapTime(ny)
+  if not ny or type(ny.startsAt) ~= "number" or type(ny.endsAt) ~= "number" then return nil end
+  local period = tonumber(ny.period) or 0
+  local target = tonumber(ny.target) or 0
+  if period <= 0 then return nil end
+  local base = ny.startsAt + (target / 360) * period
+  local k = 0
+  while base + k * period < ny.startsAt do k = k + 1 end
+  local t = base + k * period
+  local now = workspace:GetServerTimeNow()
+  while t + period <= ny.endsAt and t < now + 0.08 do
+    t = t + period
+  end
+  if t > ny.endsAt then return ny.endsAt - 0.05 end
+  return t
+end
+
+local function nyTapOnce(client, battleId, serial)
+  local cmd = getCommandRemote()
+  if not cmd then return nil, "ไม่พบ Remote Command ของเกม" end
+  local ok, res = pcall(function()
+    return cmd:InvokeServer(HttpService:GenerateGUID(false), "NyeTap", { battleId = battleId, serial = serial })
+  end)
+  if not ok then return nil, tostring(res) end
+  if type(res) == "table" and res.state and client and type(client.Apply) == "function" then
+    pcall(function() client:Apply(res.state) end)
+  end
+  return res, nil
+end
+
+local function runEventBattle(client, generation)
+  local tier = EVENT_TIERS[Settings.eventTier] or 2
+  local p = client.p
+  local team = p and p.teams and p.teams[p.teamSlot]
+  if type(team) ~= "table" or #team ~= 4 then
+    return "error", "ทีมปัจจุบันมีไม่ครบ 4 คน (อีเวนต์ต้องใช้ทีม 4 คน) - จัดทีมก่อน"
+  end
+  local errMsg = nil
+  pcall(function()
+    client:Request("NyeStart", { tier = tier }, function() end, function(m) errMsg = tostring(m) end)
+  end)
+  local waited = 0
+  while waited < 8 do
+    task.wait(0.4)
+    waited = waited + 0.4
+    if not EventSys.on or EventSys.generation ~= generation then return "stopped", "stopped" end
+    local b = client.b
+    if b and b.mode == "ny_last_hour" then break end
+    if errMsg then return "error", errMsg end
+  end
+  local battle = client.b
+  if not battle or battle.mode ~= "ny_last_hour" then
+    if errMsg then return "error", errMsg end
+    return "error", "เริ่มอีเวนต์ไม่สำเร็จ (เซิร์ฟเวอร์ไม่ตอบ) - อาจปิดอีเวนต์แล้วหรือทีมไม่พร้อม"
+  end
+  local battleId = battle.id
+  eventStatusUpdate(string.format("สถานะอีเวนต์: กำลังสู้กับเมริเดียน (โหมด %s) ...", tostring(Settings.eventTier)))
+  local tappedSerial = nil
+  local guardStart = os.clock()
+  while EventSys.on and EventSys.generation == generation do
+    local c = findRunningClient() or client
+    client = c
+    local b = c.b
+    if not b or b.id ~= battleId then break end
+    if b.done then break end
+    local ny = b.ny
+    if ny and ny.open and ny.serial ~= tappedSerial then
+      local tHit = computeTapTime(ny)
+      if tHit then
+        while EventSys.on and EventSys.generation == generation do
+          local c2 = findRunningClient() or client
+          local b2 = c2.b
+          if not b2 or b2.id ~= battleId or b2.done then break end
+          local now = workspace:GetServerTimeNow()
+          if now >= tHit then break end
+          local remain = tHit - now
+          if remain > 0.05 then
+            task.wait(math.min(remain - 0.02, 0.25))
+          else
+            task.wait()
+          end
+        end
+        local c3 = findRunningClient() or client
+        local b3 = c3.b
+        if b3 and b3.id == battleId and not b3.done and b3.ny and b3.ny.open and b3.ny.serial == ny.serial then
+          tappedSerial = ny.serial
+          local res, terr = nyTapOnce(c3, battleId, ny.serial)
+          if res and type(res) == "table" and res.ok and res.result then
+            if res.result.accepted == false and res.result.reason == "ready" then
+              tappedSerial = nil
+            else
+              local z = res.result.zone or res.result.result or res.result.outcome
+              if z == "perfect" then
+                EventSys.perfect = EventSys.perfect + 1
+                sysLast = "Event: Perfect!"
+              elseif z == "good" then
+                EventSys.good = EventSys.good + 1
+                sysLast = "Event: Good"
+              elseif z == "miss" or z == "late" then
+                EventSys.miss = EventSys.miss + 1
+                sysLast = "Event: " .. tostring(z)
+              end
+              eventStatusUpdate(string.format("สถานะอีเวนต์: ผนึก %d/3 | Perfect %d / Good %d / Miss %d | %s", tonumber(b3.ny.completed or 0) + 1, EventSys.perfect, EventSys.good, EventSys.miss, sysLast))
+              updateSysStatus()
+            end
+          elseif terr then
+            tappedSerial = nil
+            task.wait(0.3)
+          end
+        end
+      else
+        tappedSerial = ny.serial
+      end
+    end
+    if os.clock() - guardStart > 240 then break end
+    task.wait(0.05)
+  end
+  local w = 0
+  while w < 10 do
+    local c = findRunningClient() or client
+    if c.b and c.b.id == battleId and c.b.done and c.result then break end
+    task.wait(0.4)
+    w = w + 0.4
+  end
+  local cc = findRunningClient() or client
+  local result = cc.result
+  local isWin = result and result.win == true
+  local dropsText = ""
+  local gotSecret = false
+  if result and type(result.ny) == "table" and type(result.ny.drops) == "table" then
+    local parts = {}
+    for _, d in ipairs(result.ny.drops) do
+      if type(d) == "table" then
+        local k = d.key or d.keyFull or d.id or "?"
+        local nm = NY_DROP_NAMES[k] or k
+        local amt = d.amount or d.count or d.n
+        table.insert(parts, amt and (nm .. " x" .. tostring(amt)) or nm)
+        if k == "ny_aster" or k == "ny_epoch" or k == "ny_dawn" then gotSecret = true end
+      end
+    end
+    dropsText = table.concat(parts, ", ")
+  end
+  if gotSecret and Settings.webhookEnabled and Settings.whEventSecret then
+    sendWebhook("ได้ของ Secret จากอีเวนต์ชั่วโมงสุดท้าย!", string.format("โหมด: %s\nได้: %s\nPerfect %d / Good %d / Miss %d", tostring(Settings.eventTier), dropsText, EventSys.perfect, EventSys.good, EventSys.miss), 16753920)
+  elseif Settings.webhookEnabled and Settings.whEvent then
+    sendWebhook(isWin and "Auto Event ชนะเมริเดียน" or "Auto Event จบรอบ (แพ้)", string.format("โหมด: %s\nของที่ได้: %s\nจบ %d รอบ (ชนะ %d)", tostring(Settings.eventTier), dropsText ~= "" and dropsText or "-", EventSys.runs + 1, EventSys.wins + (isWin and 1 or 0)), isWin and 3066993 or 15158332)
+  end
+  local c4 = findRunningClient() or client
+  if c4.p and type(c4.p.nyPendingGear) == "table" and #c4.p.nyPendingGear > 0 then
+    pcall(function() c4:Request("NyeClaim", {}, function() end, function() end) end)
+    task.wait(1)
+  end
+  if isWin then return "win", dropsText end
+  return "lose", dropsText
+end
+
+local function setAutoEvent(on)
+  if not on then
+    stopEvent("manual")
+    return
+  end
+  EventSys.on = true
+  EventSys.generation = EventSys.generation + 1
+  local generation = EventSys.generation
+  EventSys.runs = 0
+  EventSys.wins = 0
+  EventSys.perfect = 0
+  EventSys.good = 0
+  EventSys.miss = 0
+  dkNotify("เปิด Auto Event ชั่วโมงสุดท้ายแล้ว (โหมด " .. tostring(Settings.eventTier) .. ")")
+  task.spawn(function()
+    local client = getClient()
+    if not client or not client.p then
+      dkNotify("Auto Event: ไม่พบ profile ของเกม")
+      stopEvent("ไม่พบ profile")
+      return
+    end
+    local consecErr = 0
+    while EventSys.on and EventSys.generation == generation do
+      client = findRunningClient() or client
+      if not client or not client.p then
+        task.wait(2)
+      else
+        local b = client.b
+        if b and not b.done and b.mode ~= "ny_last_hour" then
+          task.wait(1)
+        else
+          local outcome, info = runEventBattle(client, generation)
+          if not EventSys.on or EventSys.generation ~= generation then return end
+          if outcome == "stopped" then return end
+          if outcome == "error" then
+            consecErr = consecErr + 1
+            sysLast = "Event: " .. tostring(info)
+            dkNotify("Auto Event เริ่มไม่สำเร็จ: " .. tostring(info))
+            updateSysStatus()
+            if consecErr >= 3 then
+              stopEvent(tostring(info))
+              return
+            end
+            task.wait(3)
+          else
+            consecErr = 0
+            EventSys.runs = EventSys.runs + 1
+            if outcome == "win" then EventSys.wins = EventSys.wins + 1 end
+            sysLast = string.format("Event จบรอบ: %s | %s", outcome == "win" and "ชนะ" or "แพ้", tostring(info) ~= "" and tostring(info) or "-")
+            dkNotify(string.format("อีเวนต์จบรอบ (%s) | ของที่ได้: %s", outcome, tostring(info) ~= "" and tostring(info) or "-"))
+            eventStatusUpdate(string.format("สถานะอีเวนต์: จบ %d รอบ (ชนะ %d) | Perfect %d / Good %d / Miss %d", EventSys.runs, EventSys.wins, EventSys.perfect, EventSys.good, EventSys.miss))
+            updateSysStatus()
+            local maxRuns = tonumber(Settings.eventMaxRuns) or 0
+            if maxRuns > 0 and EventSys.runs >= maxRuns then
+              stopEvent("ครบ " .. maxRuns .. " รอบ")
+              return
+            end
+            if not Settings.eventLoop then
+              stopEvent("จบ 1 รอบ (ปิดวนรอบอัตโนมัติ)")
+              return
+            end
+            task.wait(2)
+          end
+        end
+      end
+    end
+  end)
+  updateSysStatus()
+end
+
 
 ---------------------------------------------------------------- ตรวจ Level ขึ้นเพื่อแจ้ง Webhook
 task.spawn(function()
@@ -1363,6 +1643,8 @@ local function makeInfo(item, parent)
 		bodyLabel.Text = statusText
 	elseif item.title == "สถานะระบบเสริม" then
 		Controls.sysStatus = bodyLabel
+	elseif item.title == "สถานะอีเวนต์" then
+		Controls.eventStatus = bodyLabel
 	end
 	return bodyLabel
 end
@@ -1727,6 +2009,38 @@ local PAGES = {
 			dkNotify("ส่งข้อความทดสอบแล้ว เช็คใน Discord ได้เลย")
 		end },
 	} },
+  { name = "Event", icon = "⏰", title = "Auto Event ชั่วโมงสุดท้าย (NY Last Hour)", items = {
+    { type = "info", title = "สถานะอีเวนต์", text = "สถานะอีเวนต์: ยังไม่ทำงาน (ต้องมีทีม 4 คนในทีมปัจจุบัน)" },
+    { type = "info", title = "อีเวนต์ชั่วโมงสุดท้าย", text = "บอสเมริเดียน (MERIDIAN) กดหยุดเข็มตรงโซนเขียว (Perfect) / เหลือง (Good) 3 ผนึกให้ครบ\nชนะได้ของเสริม 1 ชิ้นแน่นอน + ลุ้น Secret: แอสเทอร์ผนึก / คทาสิ้นยุค / โล่รุ่งอรุณ\nต้องใช้ทีม 4 คน และอีเวนต์ต้องเปิดอยู่ (เหลือเวลาตามที่เกมกำหนด)" },
+    { type = "toggle", id = "eventEnabled", name = "Auto Event (กดเข็มอัตโนมัติ + วนรอบ)", ready = true, callback = function(state)
+      Settings.eventEnabled = state
+      setAutoEvent(state)
+    end },
+    { type = "dropdown", name = "โหมดอีเวนต์", options = { "ราตรี (375K)", "ฝึกซ้อม (200K)", "เที่ยงคืน (525K)" }, callback = function(value)
+      Settings.eventTier = value
+    end },
+    { type = "dropdown", name = "จำนวนรอบสูงสุด (อีเวนต์)", options = { "ไม่จำกัด", "10 รอบ", "25 รอบ", "50 รอบ", "100 รอบ" }, callback = function(value)
+      local map = { ["ไม่จำกัด"] = 0, ["10 รอบ"] = 10, ["25 รอบ"] = 25, ["50 รอบ"] = 50, ["100 รอบ"] = 100 }
+      Settings.eventMaxRuns = map[value] or 0
+    end },
+    { type = "toggle", name = "วนรอบอัตโนมัติ (จบแล้วเริ่มใหม่ทันที)", ready = true, callback = function(state)
+      Settings.eventLoop = state
+    end },
+    { type = "toggle", name = "แจ้ง Webhook ทุกรอบที่จบอีเวนต์", ready = true, callback = function(state)
+      Settings.whEvent = state
+    end },
+    { type = "toggle", name = "แจ้ง Webhook พิเศษเมื่อได้ Secret", ready = true, callback = function(state)
+      Settings.whEventSecret = state
+    end },
+    { type = "button", name = "รับของค้างจากอีเวนต์ (NyeClaim)", ready = true, callback = function()
+      local client = getClient()
+      if client then
+        pcall(function() client:Request("NyeClaim", {}, function() dkNotify("รับของค้างสำเร็จ") end, function(m) dkNotify("รับของค้างไม่สำเร็จ: " .. tostring(m)) end) end)
+      else
+        dkNotify("ไม่พบ GameClient ของเกม")
+      end
+    end },
+  } },
 	{ name = "Discord", icon = "💬", title = "Discord", items = {
 		{ type = "info", title = "เข้าร่วมชุมชน DKHUB", text = "แจ้งปัญหา ขอฟีเจอร์ และติดตามข่าวสารได้ที่ Discord" },
 		{ type = "textbox", id = "discordLink", name = "ลิงก์ Discord", text = DISCORD_LINK, readonly = true },
@@ -1804,6 +2118,8 @@ if type(env) == "table" then
 		SetAutoGear = setAutoGear,
 		SetAutoEquip = setAutoEquip,
 		SetAutoSummon = setAutoSummon,
+		Event = EventSys,
+		SetAutoEvent = setAutoEvent,
 	}
 end
 print("[DKAutoFarm] UI ready -- แท็บ Auto Farm พร้อมใช้งาน (RightShift เปิด/ย่อ)")
